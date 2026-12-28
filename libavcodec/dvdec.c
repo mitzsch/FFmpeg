@@ -252,6 +252,7 @@ static av_cold int dvvideo_decode_init(AVCodecContext *avctx)
 
     avctx->chroma_sample_location = AVCHROMA_LOC_TOPLEFT;
 
+    avctx->bits_per_raw_sample = 0;
     ff_idctdsp_init(&s->idsp, avctx);
 
     for (i = 0; i < 64; i++)
@@ -656,8 +657,7 @@ static int dvvideo_decode_frame(AVCodecContext *avctx, AVFrame *frame,
     vsc_pack = buf + 80 * 5 + 48 + 5;
     if (*vsc_pack == DV_VIDEO_CONTROL) {
         apt    = buf[4] & 0x07;
-        is16_9 = (vsc_pack[2] & 0x07) == 0x02 ||
-                 (!apt && (vsc_pack[2] & 0x07) == 0x07);
+        is16_9 = ff_dv_is_16_9(apt, vsc_pack);
         ff_set_sar(avctx, s->sys->sar[is16_9]);
     }
 
@@ -666,12 +666,16 @@ static int dvvideo_decode_frame(AVCodecContext *avctx, AVFrame *frame,
 
     /* Determine the codec's field order from the packet */
     if ( *vsc_pack == DV_VIDEO_CONTROL ) {
-        if (avctx->height == 720) {
+        if (sys->height == 720) {
             frame->flags &= ~AV_FRAME_FLAG_INTERLACED;
             frame->flags &= ~AV_FRAME_FLAG_TOP_FIELD_FIRST;
-        } else if (avctx->height == 1080) {
-            frame->flags |= AV_FRAME_FLAG_INTERLACED;
-            frame->flags |= AV_FRAME_FLAG_TOP_FIELD_FIRST * ((vsc_pack[3] & 0x40) == 0x40);
+        } else if (sys->height == 1080) {
+            /* SMPTE 370M has no interlace flag, progressive frames are
+             * coded as two fields and only signaled by the container */
+            if (avctx->field_order != AV_FIELD_PROGRESSIVE) {
+                frame->flags |= AV_FRAME_FLAG_INTERLACED;
+                frame->flags |= AV_FRAME_FLAG_TOP_FIELD_FIRST * ((vsc_pack[3] & 0x40) == 0x40);
+            }
         } else {
             frame->flags |= AV_FRAME_FLAG_INTERLACED * ((vsc_pack[3] & 0x10) == 0x10);
             frame->flags |= AV_FRAME_FLAG_TOP_FIELD_FIRST * !(vsc_pack[3] & 0x40);

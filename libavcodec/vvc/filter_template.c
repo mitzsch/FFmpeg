@@ -28,22 +28,73 @@ static void FUNC(lmcs_filter_luma)(uint8_t *_dst, ptrdiff_t dst_stride, const in
     pixel *dst = (pixel*)_dst;
     dst_stride /= sizeof(pixel);
 
-    for (int y = 0; y < height; y++) {
-        for (int x = 0; x < width; x++)
-            dst[x] = lut[dst[x]];
-        dst += dst_stride;
+#define LUT2(x)  dst[(x) + 0] = lut[dst[(x) + 0]]; \
+                 dst[(x) + 1] = lut[dst[(x) + 1]]
+#define LUT4(x)  LUT2(x); LUT2((x) + 2)
+#define LUT8(x)  LUT4(x); LUT4((x) + 4)
+#define LUT16(x) LUT8(x); LUT8((x) + 8)
+#define LUT_ROWS(n) do {                         \
+        for (int y = 0; y < height; y++) {       \
+            for (int x = 0; x < width; x += n) { \
+                LUT ## n(x);                     \
+            }                                    \
+            dst += dst_stride;                   \
+        }                                        \
+    } while (0)
+
+    if (!(width & 15))
+        LUT_ROWS(16);
+    else if (width == 8) {
+        for (int y = 0; y < height; y++) {
+            LUT8(0);
+            dst += dst_stride;
+        }
+    } else if (width == 4) {
+        for (int y = 0; y < height; y++) {
+            LUT4(0);
+            dst += dst_stride;
+        }
+    } else if (width == 2) {
+        for (int y = 0; y < height; y++) {
+            LUT2(0);
+            dst += dst_stride;
+        }
+    } else if (!(width & 7))
+        LUT_ROWS(8);
+    else if (!(width & 3))
+        LUT_ROWS(4);
+    else if (!(width & 1))
+        LUT_ROWS(2);
+    else {
+        for (int y = 0; y < height; y++) {
+            for (int x = 0; x < width; x++)
+                dst[x] = lut[dst[x]];
+            dst += dst_stride;
+        }
     }
+#undef LUT_ROWS
+#undef LUT16
+#undef LUT8
+#undef LUT4
+#undef LUT2
 }
 
-static av_always_inline int16_t FUNC(alf_clip)(pixel curr, pixel v0, pixel v1, int16_t clip)
+/* Returning int lets x86-64 GCC and MSVC omit the sign extension
+ * of the clipped sum before coefficient multiplication. */
+#if ARCH_X86_64 && !defined(__clang__) && (defined(__GNUC__) || defined(_MSC_VER))
+static av_always_inline int FUNC(alf_clip)(pixel curr, pixel v0, pixel v1, tpixel clip)
+#else
+static av_always_inline tpixel FUNC(alf_clip)(pixel curr, pixel v0, pixel v1, tpixel clip)
+#endif
 {
     return av_clip(v0 - curr, -clip, clip) + av_clip(v1 - curr, -clip, clip);
 }
 
 static void FUNC(alf_filter_luma)(uint8_t *_dst, ptrdiff_t dst_stride, const uint8_t *_src, ptrdiff_t src_stride,
-    const int width, const int height, const int16_t *filter, const int16_t *clip, const int vb_pos)
+    const int width, const int height, const int16_t *filter, const int16_t *_clip, const int vb_pos)
 {
     const pixel *src    = (pixel *)_src;
+    const tpixel *clip  = (const tpixel *)_clip;
     const int shift     = 7;
     const int offset    = 1 << ( shift - 1 );
     const int vb_above  = vb_pos - 4;
@@ -135,13 +186,14 @@ static void FUNC(alf_filter_luma)(uint8_t *_dst, ptrdiff_t dst_stride, const uin
 }
 
 static void FUNC(alf_filter_chroma)(uint8_t* _dst, ptrdiff_t dst_stride, const uint8_t* _src, ptrdiff_t src_stride,
-    const int width, const int height, const int16_t* filter, const int16_t* clip, const int vb_pos)
+    const int width, const int height, const int16_t *filter, const int16_t *_clip, const int vb_pos)
 {
-    const pixel *src = (pixel *)_src;
-    const int shift  = 7;
-    const int offset = 1 << ( shift - 1 );
-    const int vb_above  = vb_pos - 2;
-    const int vb_below  = vb_pos + 1;
+    const pixel *src   = (pixel *)_src;
+    const tpixel *clip = (const tpixel *)_clip;
+    const int shift    = 7;
+    const int offset   = 1 << ( shift - 1 );
+    const int vb_above = vb_pos - 2;
+    const int vb_below = vb_pos + 1;
 
     dst_stride /= sizeof(pixel);
     src_stride /= sizeof(pixel);
@@ -214,40 +266,34 @@ static void FUNC(alf_filter_cc)(uint8_t *_dst, ptrdiff_t dst_stride, const uint8
     const int width, const int height, const int hs, const int vs, const int16_t *filter, const int vb_pos)
 {
     const ptrdiff_t stride = luma_stride / sizeof(pixel);
+    const int c0 = filter[0], c1 = filter[1], c2 = filter[2];
+    const int c3 = filter[3], c4 = filter[4], c5 = filter[5], c6 = filter[6];
+    const int center_coeff = c0 + c1 + c2 + c3 + c4 + c5 + c6;
 
     dst_stride /= sizeof(pixel);
-
     for (int y = 0; y < height; y++) {
+        pixel *dst = (pixel *)_dst + y * dst_stride;
+        const pixel *s1 = (const pixel *)_luma + (y << vs) * stride;
+        const pixel *s0 = s1 - stride;
+        const pixel *s2 = s1 + stride;
+        const pixel *s3 = s1 + 2 * stride;
+        const int pos = y << vs;
+
+        if (!vs && (pos == vb_pos || pos == vb_pos + 1))
+            continue;
+        if (pos == vb_pos - 2 || pos == vb_pos + 1)
+            s3 = s2;
+        else if (pos == vb_pos - 1 || pos == vb_pos)
+            s3 = s2 = s0 = s1;
+
         for (int x = 0; x < width; x++) {
-            int sum = 0;
-            pixel *dst  = (pixel *)_dst  + y * dst_stride + x;
-            const pixel *src  = (pixel *)_luma + (y << vs) * stride + (x << hs);
+            const int sx = x << hs;
+            int sum = c0 * s0[sx] + c1 * s1[sx - 1] + c2 * s1[sx + 1] +
+                      c3 * s2[sx - 1] + c4 * s2[sx] + c5 * s2[sx + 1] +
+                      c6 * s3[sx] - center_coeff * s1[sx];
 
-            const pixel *s0 = src - stride;
-            const pixel *s1 = src;
-            const pixel *s2 = src + stride;
-            const pixel *s3 = src + 2 * stride;
-
-            const int pos = y << vs;
-            if (!vs && (pos == vb_pos || pos == vb_pos + 1))
-                continue;
-
-            if (pos == (vb_pos - 2) || pos == (vb_pos + 1))
-                s3 = s2;
-            else  if (pos == (vb_pos - 1) || pos == vb_pos)
-                s3 = s2 = s0 = s1;
-
-
-            sum += filter[0] * (*s0 - *src);
-            sum += filter[1] * (*(s1 - 1) - *src);
-            sum += filter[2] * (*(s1 + 1) - *src);
-            sum += filter[3] * (*(s2 - 1) - *src);
-            sum += filter[4] * (*s2 - *src);
-            sum += filter[5] * (*(s2 + 1) - *src);
-            sum += filter[6] * (*s3 - *src);
             sum = av_clip((sum + 64) >> 7, -(1 << (BIT_DEPTH - 1)), (1 << (BIT_DEPTH - 1)) - 1);
-            sum += *dst;
-            *dst = av_clip_pixel(sum);
+            dst[x] = av_clip_pixel(sum + dst[x]);
         }
     }
 }
@@ -370,7 +416,7 @@ static void FUNC(alf_classify)(int *class_idx, int *transpose_idx,
 
 }
 
-static void FUNC(alf_recon_coeff_and_clip)(int16_t *coeff, int16_t *clip,
+static void FUNC(alf_recon_coeff_and_clip)(int16_t *coeff, int16_t *_clip,
     const int *class_idx, const int *transpose_idx, const int size,
     const int16_t *coeff_set, const uint8_t *clip_idx_set, const uint8_t *class_to_filt)
 {
@@ -381,19 +427,42 @@ static void FUNC(alf_recon_coeff_and_clip)(int16_t *coeff, int16_t *clip,
         { 9, 8, 10, 4, 3, 7, 11, 5, 1, 0, 2, 6 },
     };
 
-    const int16_t clip_set[] = {
+    const tpixel clip_set[] = {
         1 << BIT_DEPTH, 1 << (BIT_DEPTH - 3), 1 << (BIT_DEPTH - 5), 1 << (BIT_DEPTH - 7)
     };
 
-    for (int i = 0; i < size; i++) {
-        const int16_t  *src_coeff = coeff_set + class_to_filt[class_idx[i]] * ALF_NUM_COEFF_LUMA;
-        const uint8_t *clip_idx  = clip_idx_set + class_idx[i] * ALF_NUM_COEFF_LUMA;
+    tpixel *clip = (tpixel *)_clip;
+    int offsets[FF_ARRAY_ELEMS(index)][ALF_NUM_FILTERS_LUMA] = { 0 };
 
-        for (int j = 0; j < ALF_NUM_COEFF_LUMA; j++) {
-            const int idx = index[transpose_idx[i]][j];
-            *coeff++ = src_coeff[idx];
-            *clip++  = clip_set[clip_idx[idx]];
+    for (int i = 0, offset = 0; i < size; i++, offset += ALF_NUM_COEFF_LUMA) {
+        const int c      = class_idx[i];
+        const int t      = transpose_idx[i];
+        const int cached = offsets[t][c];
+
+        if (cached) {
+            memcpy(coeff + offset, coeff + cached - 1, ALF_NUM_COEFF_LUMA * sizeof(*coeff));
+            memcpy(clip  + offset, clip  + cached - 1, ALF_NUM_COEFF_LUMA * sizeof(*clip));
+        } else {
+            const int16_t *src_coeff = coeff_set + class_to_filt[c] * ALF_NUM_COEFF_LUMA;
+            const uint8_t *clip_idx  = clip_idx_set + c * ALF_NUM_COEFF_LUMA;
+
+            for (int j = 0; j < ALF_NUM_COEFF_LUMA; j++) {
+                const int idx     = index[t][j];
+                coeff[offset + j] = src_coeff[idx];
+                clip[offset + j]  = clip_set[clip_idx[idx]];
+            }
+            offsets[t][c] = offset + 1;
         }
+    }
+}
+
+static void FUNC(alf_get_clip_from_idx)(int16_t *_clip, const uint8_t *clip_idx)
+{
+    tpixel *clip = (tpixel *)_clip;
+    const int offset[] = { 0, 3, 5, 7 };
+
+    for (int i = 0; i < ALF_NUM_COEFF_CHROMA; i++) {
+        clip[i] = 1 << (BIT_DEPTH - offset[clip_idx[i]]);
     }
 }
 
@@ -854,9 +923,10 @@ static void FUNC(ff_vvc_sao_dsp_init)(VVCSAODSPContext *const sao)
 
 static void FUNC(ff_vvc_alf_dsp_init)(VVCALFDSPContext *const alf)
 {
-    alf->filter[LUMA]    = FUNC(alf_filter_luma);
-    alf->filter[CHROMA]  = FUNC(alf_filter_chroma);
-    alf->filter_cc       = FUNC(alf_filter_cc);
-    alf->classify        = FUNC(alf_classify);
+    alf->filter[LUMA]         = FUNC(alf_filter_luma);
+    alf->filter[CHROMA]       = FUNC(alf_filter_chroma);
+    alf->filter_cc            = FUNC(alf_filter_cc);
+    alf->classify             = FUNC(alf_classify);
     alf->recon_coeff_and_clip = FUNC(alf_recon_coeff_and_clip);
+    alf->get_clip_from_idx    = FUNC(alf_get_clip_from_idx);
 }

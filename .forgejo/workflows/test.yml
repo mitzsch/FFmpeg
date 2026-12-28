@@ -59,7 +59,7 @@ jobs:
           echo "hash=$(find fate-suite -type f -printf "%P %s %T@\n" | sort | sha256sum | cut -d' ' -f1)" >> $FORGEJO_OUTPUT
       - name: Cache Fate-Suite
         uses: actions/cache/save@v5
-        if: ${{ format('fate-suite-{0}', steps.fate.outputs.hash) != steps.cache.outputs.cache-matched-key }}
+        if: ${{ forge.event_name != 'pull_request' && format('fate-suite-{0}', steps.fate.outputs.hash) != steps.cache.outputs.cache-matched-key }}
         with:
           path: fate-suite
           key: fate-suite-${{ steps.fate.outputs.hash }}
@@ -95,13 +95,13 @@ jobs:
             image: 'ghcr.io/ffmpeg-builds/ffmpeg-builds/base-linuxppc64:latest'
             target_exec: 'qemu-ppc64'
             runner: 'linux-aarch64-big'
-          - name: 'Qemu, Linux, mips64'
-            image: 'ghcr.io/ffmpeg-builds/ffmpeg-builds/base-linuxmips64:latest'
-            target_exec: 'qemu-mips64'
-            runner: 'linux-aarch64-big'
           - name: 'Qemu, Linux, riscv64'
             image: 'ghcr.io/ffmpeg-builds/ffmpeg-builds/base-linuxriscv64:latest'
             target_exec: 'qemu-riscv64'
+            runner: 'linux-aarch64-big'
+          - name: 'Qemu, Linux, arm'
+            image: 'ghcr.io/ffmpeg-builds/ffmpeg-builds/base-linuxarm32:latest'
+            target_exec: 'qemu-armhf'
             runner: 'linux-aarch64-big'
     runs-on: ${{ matrix.runner }}
     container: ${{ matrix.image }}
@@ -143,7 +143,7 @@ jobs:
           echo "hash=$(find fate-suite -type f -printf "%P %s %T@\n" | sort | sha256sum | cut -d' ' -f1)" >> $FORGEJO_OUTPUT
       - name: Cache Fate-Suite
         uses: actions/cache/save@v5
-        if: ${{ format('fate-suite-{0}', steps.fate.outputs.hash) != steps.cache.outputs.cache-matched-key }}
+        if: ${{ forge.event_name != 'pull_request' && format('fate-suite-{0}', steps.fate.outputs.hash) != steps.cache.outputs.cache-matched-key }}
         with:
           path: fate-suite
           key: fate-suite-${{ steps.fate.outputs.hash }}

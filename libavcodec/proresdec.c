@@ -199,6 +199,13 @@ static int describes_colour(int value, const char *name)
     return value != 0 && value != 2 && value != 3 && name;
 }
 
+static void permute_qmat(uint8_t *perm_qmat, const uint8_t *qmat,
+                         const uint8_t *perm)
+{
+    for (int i = 0; i < 64; ++i)
+        perm_qmat[perm[i]] = qmat[i];
+}
+
 static int decode_frame_header(ProresContext *ctx, const uint8_t *buf,
                                const int data_size, AVCodecContext *avctx)
 {
@@ -287,8 +294,10 @@ static int decode_frame_header(ProresContext *ctx, const uint8_t *buf,
         *fmtp++ = ctx->pix_fmt;
         *fmtp = AV_PIX_FMT_NONE;
 
-        if ((ret = ff_get_format(avctx, pix_fmts)) < 0)
+        if ((ret = ff_get_format(avctx, pix_fmts)) < 0) {
+            ctx->pix_fmt = AV_PIX_FMT_NONE;
             return ret;
+        }
 
         avctx->pix_fmt = ret;
 #else
@@ -313,7 +322,7 @@ static int decode_frame_header(ProresContext *ctx, const uint8_t *buf,
             av_log(avctx, AV_LOG_ERROR, "Header truncated\n");
             return AVERROR_INVALIDDATA;
         }
-        ff_permute_scantable(ctx->qmat_luma, ctx->prodsp.idct_permutation, ptr);
+        permute_qmat(ctx->qmat_luma, ptr, ctx->prodsp.idct_permutation);
         ptr += 64;
     } else {
         memset(ctx->qmat_luma, 4, 64);
@@ -324,7 +333,7 @@ static int decode_frame_header(ProresContext *ctx, const uint8_t *buf,
             av_log(avctx, AV_LOG_ERROR, "Header truncated\n");
             return AVERROR_INVALIDDATA;
         }
-        ff_permute_scantable(ctx->qmat_chroma, ctx->prodsp.idct_permutation, ptr);
+        permute_qmat(ctx->qmat_chroma, ptr, ctx->prodsp.idct_permutation);
     } else {
         memcpy(ctx->qmat_chroma, ctx->qmat_luma, 64);
     }

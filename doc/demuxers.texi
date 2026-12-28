@@ -305,6 +305,69 @@ Dictionary of 16-byte key ID => 16-byte key, both in hex, to decrypt files encry
 
 @end table
 
+@section dra
+
+Read raw Dynamic Resolution Adaptation audio (GB/T 22726-2008) and DRA+
+(GD/J 058-2014). If automatic detection fails for a raw recording that
+starts mid-frame or contains damaged frames, use @code{-f dra}. A
+@file{.dra} extension also helps identify raw audio.
+
+@section dss, ds2
+
+Olympus, Philips and Grundig DSS and DS2 dictation demuxers.
+
+Single-format SP recordings on seekable inputs use @code{dss_sp}, at 12000 Hz.
+The packets passed to this decoder carry the frame bits most significant bit
+first, without the 16-bit word swapping or padding of the former 42-byte
+packet layout. A full frame is 41 bytes; a variable-rate SP noise frame is
+9 bytes. Use the stream codec parameters, including extradata, when opening
+the decoder.
+Applications that supply their own SP packets must use the new layout.
+
+A recording that changes between SP, variable-rate SP, LP and QP is decoded
+by the @code{dss_mixed} decoder, which passes each part to the decoder of its
+format. Its output sample rate changes with the format: 12000 Hz for SP,
+8000 Hz for LP and 16000 Hz for QP. Applications have to follow the
+@code{sample_rate} of each decoded frame. An input that cannot seek, such as
+a pipe, cannot be scanned for a change of format before it is read, so it is
+always read this way, even when the whole recording is in one format. Let
+FFmpeg select the decoder in this case; forcing @code{dss_sp} on a stream
+reported as @code{dss_mixed} does not decode it correctly.
+
+@subsection Options
+
+@table @option
+
+@item password
+Password of an encrypted DS2 file, at most 16 bytes. An encrypted file
+cannot be read without it.
+
+@item extract
+Select which part of a DS2 recording to read. Annotations are spoken
+comments recorded into the main dictation. Possible values:
+@table @samp
+@item all
+The whole recording, with the annotations in place. This is the default.
+@item main
+The main dictation only, with the annotations and their time removed.
+@item annotations
+The annotations only, without gaps for the omitted dictation.
+@end table
+Extraction of the main dictation or annotations is not supported for
+recordings that change between SP, variable-rate SP, LP and QP.
+
+@end table
+
+@section dv
+
+When copying a DVCPRO50 recording whose second stereo pair starts late,
+set the input @option{probesize} and @option{analyzeduration} high enough to
+reach its first packet so that @option{-map} can select it.
+For raw DV output with all streams mapped from a seekable file, also use
+@option{-ss 0} before @option{-i} to return to the beginning after probing.
+To preserve the original embedded audio and slot layout in raw DV output,
+use @code{-map 0:v -c:v copy}.
+
 @section dvdvideo
 
 DVD-Video demuxer, powered by libdvdnav and libdvdread.
@@ -610,7 +673,8 @@ Enabled by default.
 
 @item http_multiple
 Use multiple HTTP connections for downloading HTTP segments.
-Enabled by default for HTTP/1.1 servers.
+Enabled by default for unencrypted segments on HTTP/1.1 servers.
+Set to 1 to also prefetch AES-128 segments whose key is already cached.
 
 @item http_seekable
 Use HTTP partial requests for downloading HTTP segments.
@@ -946,6 +1010,47 @@ verbose level.
 Default is disabled.
 @end table
 
+@subsection Seeking
+
+A timestamp seek lands the selected stream, or the default one, on its last
+keyframe block at or before the target; every block of an audio track is
+one. A search over the clusters finds it, narrowed by the cues and by the
+blocks already read, and reads at most 64 MiB on each side of the target.
+An index entry that meets the bounds may be used without a search.
+
+The search is best effort: it finds clusters by their ID and the elements
+around it. Data that looks like a cluster can be taken for one, and a
+cluster of an unusual layout can be passed over.
+
+The output of a landing starts at its block, after the pre-roll with
+@code{AVSEEK_FLAG_PREROLL}, and at the end of the priming for the first
+block of a track. If it starts before the minimum, the next landing is used.
+If that one starts after the maximum, the seek fails and reading goes on
+from where the demuxer was, without the packets buffered before the call.
+
+A target up to the end of the priming, or before the first block, lands on
+that block whatever the bounds. The first block is looked for in the first
+4 MiB of clusters. A track that starts later has no priming for a seek, and
+does not take part in a seek of another stream until one of its blocks has
+been read.
+
+The other audio and video tracks land in the same way, without bounds, on
+the earlier of the target and of the start of the output of the selected
+stream. Reading resumes at the earliest cluster a track lands in, and
+subtitle blocks are returned from there on. With @option{best_fit_ts}, an
+audio block up to one tick of the file before the landing counts as at it.
+
+With @code{AVSEEK_FLAG_ANY}, any block is a landing and the bounds are not
+used. Later blocks can have earlier presentation timestamps.
+
+An input that cannot be repositioned is read on until its keyframe blocks
+pass the target, for at most 64 MiB past it. Reading continues from there,
+with the block last read, when the input cannot go back to the landing or
+when the seek fails.
+
+A byte seek is best effort: reading resumes at the first top-level element
+ID found at or after the offset, even inside the data of another element.
+
 @section mov/mp4/3gp
 
 Demuxer for Quicktime File Format & ISO/IEC Base Media File Format (ISO/IEC 14496-12 or MPEG-4 Part 12, ISO/IEC 15444-12 or JPEG 2000 Part 12).
@@ -971,27 +1076,51 @@ that stream from identified point. This can lead to a different sequence of pack
 to demuxing linearly from the beginning. Default is true.
 
 @item ignore_editlist
-Ignore any edit list atoms. The demuxer, by default, modifies the stream index to reflect the
-timeline described by the edit list. Default is false.
+Ignore any edit list atoms. By default, packet timestamps follow the edit list,
+while the stream index keeps the coded timestamps. Default is false.
+
+Stream copy can make audio preroll audible or retain packets omitted by
+a cut between edits. Re-encode the audio to keep the cut.
+
+@item best_fit_ts @var{bool}
+Fit audio timestamps to the packet length in samples when that length is
+known from the codec. For example, a muxer using a 48 kHz track clock for
+44.1 kHz AAC may round every 1024-sample packet to 1115 ticks. This
+accumulates about 6 ms of drift in 15 s.
+
+A packet duration within one track tick of the expected length is set to
+that length, even when the track clock equals the sample rate. Other
+durations are rescaled, with the rounding carried from one to the next. A
+short final packet on a clock that equals the sample rate keeps its exact
+duration. Edit list media times follow the packets they point into.
+
+Tracks with a repeated duration that converts to a different packet length
+keep the clock of the file. So do tracks whose packets a parser re-times,
+tracks with composition offsets or multiple sample descriptions, AAC tracks
+that may use implicit SBR, fragmented files, and non-seekable input.
+
+Ruling out fragments walks the movie header box once before its tracks are
+read, which may cost extra requests on network input.
+
+Default is disabled.
 
 @item advanced_editlist
-Modify the stream index to reflect the timeline described by the edit list. @code{ignore_editlist}
-must be set to false for this option to be effective.
-If both @code{ignore_editlist} and this option are set to false, then only the
-start of the stream index is modified to reflect initial dwell time or starting timestamp
-described by the edit list. Default is true.
+Deprecated, has no effect.
 
 @item ignore_chapters
 Don't parse chapters. This includes GoPro 'HiLight' tags/moments. Note that chapters are
 only parsed when input is seekable. Default is false.
 
 @item use_mfra_for
-For seekable fragmented input, set fragment's starting timestamp from media fragment random access box, if present.
+For seekable fragmented input, in the @code{pts} and @code{dts} modes, read the media fragment random access box,
+if present and consistent with the fragments, and use it as the index of the fragments, so that they do not all have
+to be read when the file is opened. Its timestamps set the starting timestamp of the listed fragments that have no
+@code{tfdt} box, and of all the listed fragments if @code{use_tfdt} is disabled.
 
 Following options are available:
 @table @samp
 @item auto
-Auto-detect whether to set mfra timestamps as PTS or DTS @emph{(default)}
+Use the @code{pts} mode for files written by Anevia muxers, and do not use the mfra box otherwise @emph{(default)}
 
 @item dts
 Set mfra timestamps as DTS
@@ -1000,14 +1129,14 @@ Set mfra timestamps as DTS
 Set mfra timestamps as PTS
 
 @item 0
-Don't use mfra box to set timestamps
+Don't use the mfra box
 @end table
 
 @item use_tfdt
 For fragmented input, set fragment's starting timestamp to @code{baseMediaDecodeTime} from the @code{tfdt} box.
 Default is enabled, which will prefer to use the @code{tfdt} box to set DTS. Disable to use the @code{earliest_presentation_time} from the @code{sidx} box.
-In either case, the timestamp from the @code{mfra} box will be used if it's available and @code{use_mfra_for} is
-set to pts or dts.
+If it is disabled, or for the fragments that have no @code{tfdt} box, the timestamp from the @code{mfra} box will
+be used if it's available and @code{use_mfra_for} is set to pts or dts.
 
 @item export_all
 Export unrecognized boxes within the @var{udta} box as metadata entries. The first four
@@ -1108,6 +1237,55 @@ MJPEG stream. Turning this option on by setting it to 1 will result in a stricte
 of the boundary value.
 @end table
 
+@section ogg
+
+Ogg demuxer.
+
+Seeking by timestamp lands on a page. The landing is the last page from
+which the first packet of the stream is at or before the target. If that
+packet is before the minimum, the next page is used when its first packet is
+not after the maximum. If neither is inside the bounds, the seek fails with
+@code{AVERROR(ERANGE)}. If the target precedes the first landing, the seek
+uses that first landing.
+
+After a seek that fails, reading goes on from the first page that had not
+been read. The packets left in the page that was being read are lost, with
+the ones buffered before the call.
+
+The bounds apply to the timestamp of that first packet, or to the start time
+of the stream when the packet is before it. Decoded output can start later,
+after the samples the decoder discards. A seek into the last packet of an
+audio stream can succeed and decode no samples.
+
+When the landing is at or before the start time of a stream that starts
+with the file, the demuxer reads from the start of the file. This can return
+priming packets with timestamps before the minimum.
+
+The rule is applied in the time base of the selected stream. A target given
+in microseconds can round to a later tick of that stream, and bounds with no
+tick between them make the seek fail.
+
+With @code{AVSEEK_FLAG_PREROLL}, a Vorbis landing counts from the end of its
+first packet, which the decoder does not output.
+
+On a video stream without @code{AVSEEK_FLAG_ANY}, a page is judged by the
+first keyframe that starts on it, and a page without one is no landing. If
+no keyframe of the stream has a timestamp, the seek can land on a non-key
+packet.
+
+Timestamp seeking is supported for single-link Ogg files. Seeking across
+chained links is not supported.
+
+When the input does not report its size, the demuxer cannot search the
+file: it reads forward to the target from the last packet it has indexed at
+or before it, or from the start of the file. An input that cannot seek is
+read the same way, and the seek fails when it needs data that is no longer
+buffered.
+
+The landing rule relies on timestamps that grow through the file. Dirac
+stores pictures out of presentation order, so an @code{AVSEEK_FLAG_ANY} seek
+on it can land on an earlier picture than the last one that qualifies.
+
 @section rawvideo
 
 Raw video demuxer.
@@ -1168,7 +1346,8 @@ Render CC to ASS using the built-in decoder:
 ffmpeg -i CC.rcwt.bin CC.ass
 @end example
 Note that if your output appears to be empty, you may have to manually
-set the decoder's @option{data_field} option to pick the desired CC substream.
+set the decoder's @option{data_field} and @option{data_channel} options to pick
+the desired CC substream.
 
 @item
 Convert an RCWT backup to Scenarist (SCC) format:
@@ -1190,6 +1369,16 @@ the tracks of the first program.
 Images with 2048 bytes per sector are detected automatically. Images that
 hold the raw sectors of 2064 bytes need the format to be forced with
 @code{-f sacd}, or a @option{formatprobesize} of at least 2M.
+
+@subsection Options
+
+@table @option
+@item area
+Select the audio area to read: @samp{all} (default), @samp{multichannel} or
+@samp{stereo}. The tracks of the two areas can differ, so select
+@samp{stereo} to get chapters that match the stereo mix. Opening the input
+fails if the disc does not have the selected area.
+@end table
 
 @section sbg
 

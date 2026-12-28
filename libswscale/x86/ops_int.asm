@@ -773,10 +773,6 @@ assert 0, SWS_UOP_MIN is not implemented for integer types
 assert 0, SWS_UOP_MAX is not implemented for integer types
 %endmacro
 
-%macro LINEAR_FMA 0-*
-assert 0, SWS_UOP_LINEAR_FMA is not implemented for integer types
-%endmacro
-
 %macro DITHER 0-*
 assert 0, SWS_UOP_DITHER is not implemented for integer types
 %endmacro
@@ -892,6 +888,8 @@ IF2 V2, linear_pass 2
 ;---------------------------------------------------------
 ; Instantiate above macros to generate all uop kernels
 
+%ifdef SWS_UOPS_MACROS
+
 %macro decl_ops 1 ; type
     DECL_%1_READ_PACKED     READ_PACKED
     DECL_%1_READ_NIBBLE     READ_NIBBLE
@@ -912,7 +910,6 @@ IF2 V2, linear_pass 2
     DECL_%1_PACK            PACK
     DECL_%1_LSHIFT          LSHIFT
     DECL_%1_RSHIFT          RSHIFT
-    DECL_%1_LINEAR_FMA      LINEAR_FMA
     DECL_%1_DITHER          DITHER
     DECL_%1_LINEAR          LINEAR
 %endmacro
@@ -965,3 +962,5 @@ decl_v2 1, decl_cast_u16
 decl_v2 1, decl_ops U32
 decl_v2 1, decl_cast_u32
 decl_v2 1, decl_cast_f32
+
+%endif

@@ -1,0 +1,2 @@
+ret:-ERANGE    first seek
+ret:-EOF

@@ -42,6 +42,7 @@
 #define ALAC_MAX_LPC_PRECISION    9
 #define ALAC_MIN_LPC_SHIFT        0
 #define ALAC_MAX_LPC_SHIFT        9
+#define ALAC_MAX_PARAM_BYTES      ((ALAC_FRAME_HEADER_SIZE + 16 + 16 + 16 * ALAC_MAX_LPC_ORDER + 7) / 8)
 
 #define ALAC_CHMODE_LEFT_RIGHT    0
 #define ALAC_CHMODE_LEFT_SIDE     1
@@ -342,9 +343,10 @@ static void alac_entropy_coder(AlacEncodeContext *s, int ch)
         history += x * s->rc.history_mult -
                    ((history * s->rc.history_mult) >> 9);
 
-        sign_modifier = 0;
-        if (x > 0xFFFF)
+        /* the reference encoder tests the coded value, x - sign_modifier */
+        if (x - sign_modifier > 0xFFFF)
             history = 0xFFFF;
+        sign_modifier = 0;
 
         if (history < 128 && i < s->frame_size) {
             unsigned int block_size = 0;
@@ -592,7 +594,8 @@ static int alac_encode_frame(AVCodecContext *avctx, AVPacket *avpkt,
     else
         max_frame_size = s->max_coded_frame_size;
 
-    if ((ret = ff_alloc_packet(avctx, avpkt, 4 * max_frame_size)) < 0)
+    if ((ret = ff_alloc_packet(avctx, avpkt, 4 * max_frame_size +
+                               avctx->ch_layout.nb_channels * ALAC_MAX_PARAM_BYTES)) < 0)
         return ret;
 
     /* use verbatim mode for compression_level 0 */

@@ -22,6 +22,7 @@
 #include "libavutil/imgutils.h"
 #include "libavutil/internal.h"
 #include "libavutil/mem.h"
+#include "libavutil/mem_internal.h"
 #include "libavutil/opt.h"
 #include "libavutil/pixdesc.h"
 #include "libavutil/tx.h"
@@ -68,6 +69,7 @@ typedef struct FFTdnoizContext {
     int   planesf;
 
     AVFrame *prev, *cur, *next;
+    int cur_disabled, next_disabled;
 
     int depth;
     int nb_planes;
@@ -412,8 +414,8 @@ static void filter_block3d2(FFTdnoizContext *s, int plane, float *pbuffer, float
 
     for (int i = 0; i < block; i++) {
         for (int j = 0; j < block; j++) {
-            AVComplexFloat buffer[BSIZE];
-            AVComplexFloat outbuffer[BSIZE];
+            LOCAL_ALIGNED_32(AVComplexFloat, buffer,    [BSIZE]);
+            LOCAL_ALIGNED_32(AVComplexFloat, outbuffer, [BSIZE]);
 
             buffer[0].re = pbuff[2 * j    ];
             buffer[0].im = pbuff[2 * j + 1];
@@ -473,8 +475,8 @@ static void filter_block3d1(FFTdnoizContext *s, int plane, float *pbuffer,
 
     for (int i = 0; i < block; i++) {
         for (int j = 0; j < block; j++) {
-            AVComplexFloat buffer[BSIZE];
-            AVComplexFloat outbuffer[BSIZE];
+            LOCAL_ALIGNED_32(AVComplexFloat, buffer,    [BSIZE]);
+            LOCAL_ALIGNED_32(AVComplexFloat, outbuffer, [BSIZE]);
 
             buffer[0].re = pbuff[2 * j    ];
             buffer[0].im = pbuff[2 * j + 1];
@@ -563,7 +565,7 @@ static int denoise(AVFilterContext *ctx, void *arg,
         const int slice_start = ff_slice_pos(noy, jobnr, nb_jobs);
         const int slice_end = ff_slice_pos(noy, jobnr + 1, nb_jobs);
 
-        if (!((1 << plane) & s->planesf) || ctx->is_disabled)
+        if (!((1 << plane) & s->planesf) || s->cur_disabled)
             continue;
 
         for (int y = slice_start; y < slice_end; y++) {
@@ -609,8 +611,12 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
     AVFilterContext *ctx = inlink->dst;
     FFTdnoizContext *s = ctx->priv;
     AVFilterLink *outlink = ctx->outputs[0];
-    int direct, plane;
+    int plane, ret;
     AVFrame *out;
+
+    /* with next, cur is the frame before in, so keep its timeline state */
+    s->cur_disabled  = s->nb_next > 0 ? s->next_disabled : ctx->is_disabled;
+    s->next_disabled = ctx->is_disabled;
 
     if (s->nb_next > 0 && s->nb_prev > 0) {
         av_frame_free(&s->prev);
@@ -642,19 +648,20 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
         if (!s->prev)
             return AVERROR(ENOMEM);
     } else {
+        if (ctx->is_disabled || !(s->planesf & ((1 << s->nb_planes) - 1)))
+            return ff_filter_frame(outlink, in);
         s->cur = in;
     }
 
-    if (av_frame_is_writable(in) && s->nb_next == 0 && s->nb_prev == 0) {
-        direct = 1;
-        out = in;
-    } else {
-        direct = 0;
-        out = ff_get_video_buffer(outlink, outlink->w, outlink->h);
-        if (!out)
-            return AVERROR(ENOMEM);
-        av_frame_copy_props(out, s->cur);
+    /* blocks overlap and read their neighbours, so never filter in place */
+    out = ff_get_video_buffer(outlink, outlink->w, outlink->h);
+    if (!out) {
+        ret = AVERROR(ENOMEM);
+        goto end;
     }
+    ret = av_frame_copy_props(out, s->cur);
+    if (ret < 0)
+        goto end;
 
     ff_filter_execute(ctx, denoise, out, NULL,
                       FFMIN(s->planes[0].noy, s->nb_threads));
@@ -662,21 +669,20 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
     for (plane = 0; plane < s->nb_planes; plane++) {
         PlaneContext *p = &s->planes[plane];
 
-        if (!((1 << plane) & s->planesf) || ctx->is_disabled) {
-            if (!direct)
-                av_image_copy_plane(out->data[plane], out->linesize[plane],
-                                    s->cur->data[plane], s->cur->linesize[plane],
-                                    p->planewidth * (1 + (s->depth > 8)), p->planeheight);
+        if (!((1 << plane) & s->planesf) || s->cur_disabled) {
+            av_image_copy_plane(out->data[plane], out->linesize[plane],
+                                s->cur->data[plane], s->cur->linesize[plane],
+                                p->planewidth * (1 + (s->depth > 8)), p->planeheight);
             continue;
         }
     }
 
-    if (s->nb_next == 0 && s->nb_prev == 0) {
-        if (direct) {
-            s->cur = NULL;
-        } else {
-            av_frame_free(&s->cur);
-        }
+end:
+    if (s->nb_next == 0 && s->nb_prev == 0)
+        av_frame_free(&s->cur);
+    if (ret < 0) {
+        av_frame_free(&out);
+        return ret;
     }
     return ff_filter_frame(outlink, out);
 }
@@ -689,15 +695,10 @@ static int request_frame(AVFilterLink *outlink)
 
     ret = ff_request_frame(ctx->inputs[0]);
 
-    if (ret == AVERROR_EOF && (s->nb_next > 0)) {
-        AVFrame *buf;
+    /* no next frame means no input frame arrived */
+    if (ret == AVERROR_EOF && s->next) {
+        AVFrame *buf = av_frame_clone(s->next);
 
-        if (s->next && s->nb_next > 0)
-            buf = av_frame_clone(s->next);
-        else if (s->cur)
-            buf = av_frame_clone(s->cur);
-        else
-            buf = av_frame_clone(s->prev);
         if (!buf)
             return AVERROR(ENOMEM);
 

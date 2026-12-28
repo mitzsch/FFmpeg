@@ -147,16 +147,16 @@ static int query_formats(const AVFilterContext *ctx,
 static void clear_image(DrawGraphContext *s, AVFrame *out, AVFilterLink *outlink)
 {
     int i, j;
-    int bg = AV_RN32(s->bg);
+    int bg = AV_RL32(s->bg);
 
     for (i = 0; i < out->height; i++)
         for (j = 0; j < out->width; j++)
-            AV_WN32(out->data[0] + i * out->linesize[0] + j * 4, bg);
+            AV_WL32(out->data[0] + i * out->linesize[0] + j * 4, bg);
 }
 
 static inline void draw_dot(int fg, int x, int y, AVFrame *out)
 {
-    AV_WN32(out->data[0] + y * out->linesize[0] + x * 4, fg);
+    AV_WL32(out->data[0] + y * out->linesize[0] + x * 4, fg);
 }
 
 static int filter_frame(AVFilterLink *inlink, AVFrame *in)
@@ -169,7 +169,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
     AVFrame *out = s->out;
     AVFrame *clone = NULL;
     int64_t in_pts, out_pts, in_duration;
-    int i;
+    int i, ret, new_column = 1;
 
     if (s->slide == 4 && s->nb_values >= s->values_size[0] / sizeof(float)) {
         float *ptr;
@@ -208,6 +208,9 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
 
             clear_image(s, out, outlink);
         }
+        // the graph frame gets the properties of each input frame
+        av_frame_side_data_free(&out->side_data, &out->nb_side_data);
+        av_dict_free(&out->metadata);
         av_frame_copy_props(out, in);
     }
 
@@ -236,14 +239,23 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
             continue;
         }
 
+        if (new_column) {
+            ret = ff_inlink_make_frame_writable(outlink, &s->out);
+            if (ret < 0) {
+                av_frame_free(&in);
+                return ret;
+            }
+            out = s->out;
+        }
+
         values[VAR_MIN] = s->min;
         values[VAR_MAX] = s->max;
         values[VAR_VAL] = vf;
 
         fg = av_expr_eval(s->fg_expr[i], values, NULL);
-        bg = AV_RN32(s->bg);
+        bg = AV_RL32(s->bg);
 
-        if (i == 0 && (s->x >= outlink->w || s->slide == 3)) {
+        if (new_column && (s->x >= outlink->w || s->slide == 3)) {
             if (s->slide == 0 || s->slide == 1)
                 s->x = 0;
 
@@ -271,15 +283,15 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
 
         switch (s->mode) {
         case 0:
-            if (i == 0 && (s->slide > 0))
+            if (new_column && (s->slide > 0))
                 for (j = 0; j < outlink->h; j++)
                     draw_dot(bg, x, j, out);
 
-            old = AV_RN32(out->data[0] + y * out->linesize[0] + x * 4);
+            old = AV_RL32(out->data[0] + y * out->linesize[0] + x * 4);
             for (j = y; j < outlink->h; j++) {
                 if (old != bg &&
-                    (AV_RN32(out->data[0] + j * out->linesize[0] + x * 4) != old) ||
-                    AV_RN32(out->data[0] + FFMIN(j+1, outlink->h - 1) * out->linesize[0] + x * 4) != old) {
+                    (AV_RL32(out->data[0] + j * out->linesize[0] + x * 4) != old) ||
+                    AV_RL32(out->data[0] + FFMIN(j+1, outlink->h - 1) * out->linesize[0] + x * 4) != old) {
                     draw_dot(fg, x, j, out);
                     break;
                 }
@@ -287,7 +299,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
             }
             break;
         case 1:
-            if (i == 0 && (s->slide > 0))
+            if (new_column && (s->slide > 0))
                 for (j = 0; j < outlink->h; j++)
                     draw_dot(bg, x, j, out);
             draw_dot(fg, x, y, out);
@@ -298,7 +310,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
                 s->prev_y[i] = y;
             }
 
-            if (i == 0 && (s->slide > 0)) {
+            if (new_column && (s->slide > 0)) {
                 for (j = 0; j < y; j++)
                     draw_dot(bg, x, j, out);
                 for (j = outlink->h - 1; j > y; j--)
@@ -314,6 +326,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
             s->prev_y[i] = y;
             break;
         }
+        new_column = 0;
     }
 
     s->nb_values++;
@@ -352,7 +365,7 @@ static int request_frame(AVFilterLink *outlink)
 
     if (s->slide == 4 && ret == AVERROR_EOF && s->nb_values > 0) {
         s->x = l = 0;
-        step = ceil(s->nb_values / (float)s->w);
+        step = (s->nb_values + s->w - 1) / s->w;
 
         for (k = 0; k < s->nb_values; k++) {
             for (i = 0; i < 4; i++) {
@@ -369,18 +382,18 @@ static int request_frame(AVFilterLink *outlink)
                 values[VAR_VAL] = vf;
 
                 fg = av_expr_eval(s->fg_expr[i], values, NULL);
-                bg = AV_RN32(s->bg);
+                bg = AV_RL32(s->bg);
 
                 x = s->x;
                 y = (outlink->h - 1) * (1 - ((vf - s->min) / (s->max - s->min)));
 
                 switch (s->mode) {
                 case 0:
-                    old = AV_RN32(out->data[0] + y * out->linesize[0] + x * 4);
+                    old = AV_RL32(out->data[0] + y * out->linesize[0] + x * 4);
                     for (j = y; j < outlink->h; j++) {
                         if (old != bg &&
-                            (AV_RN32(out->data[0] + j * out->linesize[0] + x * 4) != old) ||
-                            AV_RN32(out->data[0] + FFMIN(j+1, outlink->h - 1) * out->linesize[0] + x * 4) != old) {
+                            (AV_RL32(out->data[0] + j * out->linesize[0] + x * 4) != old) ||
+                            AV_RL32(out->data[0] + FFMIN(j+1, outlink->h - 1) * out->linesize[0] + x * 4) != old) {
                             draw_dot(fg, x, j, out);
                             break;
                         }

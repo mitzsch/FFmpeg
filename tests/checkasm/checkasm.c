@@ -59,7 +59,7 @@ static const CheckasmTest tests[] = {
      * added in tests/fate/checkasm.mak, otherwise it doesn't get executed
      * as part of "make fate" or "make fate-checkasm". */
 #if CONFIG_AVCODEC
-    #if CONFIG_AAC_DECODER
+    #if CONFIG_AACSBR
         { "aacpsdsp", checkasm_check_aacpsdsp },
         { "sbrdsp",   checkasm_check_sbrdsp },
     #endif
@@ -243,6 +243,7 @@ static const CheckasmTest tests[] = {
     #endif
     #if CONFIG_VVC_DECODER
         { "vvc_alf", checkasm_check_vvc_alf },
+        { "vvc_itx", checkasm_check_vvc_itx },
         { "vvc_mc",  checkasm_check_vvc_mc  },
         { "vvc_pred", checkasm_check_vvc_pred },
         { "vvc_sao", checkasm_check_vvc_sao },
@@ -297,12 +298,18 @@ static const CheckasmTest tests[] = {
     #if CONFIG_PP7_FILTER
         { "vf_pp7", checkasm_check_vf_pp7 },
     #endif
+    #if CONFIG_PULLUP_FILTER
+        { "vf_pullup", checkasm_check_vf_pullup },
+    #endif
     #if CONFIG_THRESHOLD_FILTER
         { "vf_threshold", checkasm_check_vf_threshold },
     #endif
     #if CONFIG_SOBEL_FILTER
         { "vf_sobel", checkasm_check_vf_sobel },
     #endif
+#endif
+#if CONFIG_SWRESAMPLE
+    { "swri_audio_convert", checkasm_check_swri_audio_convert },
 #endif
 #if CONFIG_SWSCALE
     { "sw_gbrp", checkasm_check_sw_gbrp },

@@ -91,6 +91,7 @@ FATE_CHECKASM = fate-checkasm-aacencdsp                                 \
                 fate-checkasm-vf_mpdecimate                             \
                 fate-checkasm-vf_nlmeans                                \
                 fate-checkasm-vf_pp7                                    \
+                fate-checkasm-vf_pullup                                 \
                 fate-checkasm-vf_threshold                              \
                 fate-checkasm-vf_sobel                                  \
                 fate-checkasm-videodsp                                  \
@@ -100,9 +101,13 @@ FATE_CHECKASM = fate-checkasm-aacencdsp                                 \
                 fate-checkasm-vp8dsp                                    \
                 fate-checkasm-vp9dsp                                    \
                 fate-checkasm-vvc_alf                                   \
+                fate-checkasm-vvc_itx                                   \
                 fate-checkasm-vvc_mc                                    \
                 fate-checkasm-vvc_pred                                  \
                 fate-checkasm-vvc_sao                                   \
+
+FATE_CHECKASM-$(CONFIG_SWRESAMPLE) += fate-checkasm-swri_audio_convert
+FATE_CHECKASM += $(FATE_CHECKASM-yes)
 
 $(FATE_CHECKASM): tests/checkasm/checkasm$(EXESUF)
 $(FATE_CHECKASM): CMD = run tests/checkasm/checkasm$(EXESUF) --test=$(@:fate-checkasm-%=%)

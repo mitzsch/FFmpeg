@@ -451,10 +451,20 @@ static int is_end_of_resource(HTTPContext *s, int err, uint64_t off)
             s->filesize_from_content_range <= off);
 }
 
+static int take_skip_open_retries(AVDictionary **options)
+{
+    if (!options || !av_dict_get(*options, FF_HTTP_SKIP_OPEN_RETRIES, NULL, 0))
+        return 0;
+    av_dict_set(options, FF_HTTP_SKIP_OPEN_RETRIES, NULL, 0);
+    return 1;
+}
+
 /* Return non zero if error. With end_is_eof, the caller reports the end of a
  * resource of unknown size as EOF, and the 416 that marks it is retried only
- * if reconnect_on_http_error lists 416 by number. */
-static int http_open_cnx(URLContext *h, AVDictionary **options, int end_is_eof)
+ * if reconnect_on_http_error lists 416 by number. With skip_retries, a failed
+ * request is not retried. */
+static int http_open_cnx(URLContext *h, AVDictionary **options, int end_is_eof,
+                         int skip_retries)
 {
     HTTPAuthType cur_auth_type, cur_proxy_auth_type;
     HTTPContext *s = h->priv_data;
@@ -495,7 +505,7 @@ redo:
     s->http_code = 0;
     ret = http_open_cnx_internal(h, options);
     if (ret < 0) {
-        if (!http_should_reconnect(s, ret) ||
+        if (skip_retries || !http_should_reconnect(s, ret) ||
             (end_is_eof && is_end_of_resource(s, ret, off) &&
              !av_match_list("416", s->reconnect_on_http_error, ',')) ||
             reconnect_delay > s->reconnect_delay_max ||
@@ -587,10 +597,11 @@ fail:
 }
 
 int ff_http_do_new_request(URLContext *h, const char *uri) {
-    return ff_http_do_new_request2(h, uri, NULL);
+    return ff_http_do_new_request2(h, uri, NULL, NULL);
 }
 
-int ff_http_do_new_request2(URLContext *h, const char *uri, AVDictionary **opts)
+int ff_http_do_new_request2(URLContext *h, const char *uri, AVDictionary **opts,
+                            int *can_reopen)
 {
     HTTPContext *s = h->priv_data;
     AVDictionary *options = NULL;
@@ -653,7 +664,13 @@ int ff_http_do_new_request2(URLContext *h, const char *uri, AVDictionary **opts)
         return ret;
 
     av_log(s, AV_LOG_INFO, "Opening \'%s\' for %s\n", uri, h->flags & AVIO_FLAG_WRITE ? "writing" : "reading");
-    ret = http_open_cnx(h, &options, 0);
+    int skip_retries = take_skip_open_retries(opts);
+    int prior_reconnects = s->nb_reconnects;
+    ret = http_open_cnx(h, &options, 0, skip_retries);
+    if (ret < 0 && can_reopen &&
+        (skip_retries || s->nb_reconnects != prior_reconnects ||
+         (s->http_code >= 400 && http_should_reconnect(s, ret))))
+        *can_reopen = 0;
     av_dict_free(&options);
     return ret;
 }
@@ -821,6 +838,7 @@ static int http_open(URLContext *h, const char *uri, int flags,
                      AVDictionary **options)
 {
     HTTPContext *s = h->priv_data;
+    int skip_retries = take_skip_open_retries(options);
     int ret;
 
     if( s->seekable == 1 )
@@ -868,7 +886,7 @@ static int http_open(URLContext *h, const char *uri, int flags,
     if (s->listen) {
         return http_listen(h, uri, flags, options);
     }
-    ret = http_open_cnx(h, options, 0);
+    ret = http_open_cnx(h, options, 0, skip_retries);
 bail_out:
     if (ret < 0) {
 #if CONFIG_ZLIB
@@ -1959,6 +1977,11 @@ static int http_buf_read_compressed(URLContext *h, uint8_t *buf, int size)
     if (ret != Z_OK && ret != Z_STREAM_END)
         av_log(h, AV_LOG_WARNING, "inflate return value: %d, %s\n",
                ret, s->inflate_stream.msg);
+    if (ret == Z_STREAM_END ? s->inflate_stream.avail_in : ret != Z_OK) {
+        s->willclose = 1;
+        if (s->inflate_stream.avail_out == size)
+            return ret == Z_STREAM_END ? AVERROR_EOF : AVERROR_INVALIDDATA;
+    }
 
     return size - s->inflate_stream.avail_out;
 }
@@ -2029,7 +2052,7 @@ retry:
             if (s->willclose)
                 ffurl_closep(&s->hd);
             s->initial_requests = 0; /* continue streaming uninterrupted from now on */
-            read_ret = http_open_cnx(h, &options, 1);
+            read_ret = http_open_cnx(h, &options, 1, 0);
             av_dict_free(&options);
             if (read_ret == 0)
                 goto retry;
@@ -2333,7 +2356,7 @@ static int64_t http_seek_internal(URLContext *h, int64_t off, int whence, int fo
             remaining -= ret;
         }
 
-        ret = http_open_cnx(h, &options, 1);
+        ret = http_open_cnx(h, &options, 1, 0);
         if (ret >= 0 || http_end_of_resource(s, ret)) {
             goto done;
         } else {
@@ -2347,7 +2370,7 @@ static int64_t http_seek_internal(URLContext *h, int64_t off, int whence, int fo
         s->hd = NULL;
     }
 
-    if ((ret = http_open_cnx(h, &options, 1)) < 0 &&
+    if ((ret = http_open_cnx(h, &options, 1, 0)) < 0 &&
         !http_end_of_resource(s, ret)) {
         /* if it fails, continue on old connection if possible */
         if (old_hd) {
@@ -2377,6 +2400,8 @@ done:
 
 static int64_t http_seek(URLContext *h, int64_t off, int whence)
 {
+    if (h->flags & AVIO_FLAG_WRITE)
+        return AVERROR(ENOSYS);
     return http_seek_internal(h, off, whence, 0);
 }
 
@@ -2490,7 +2515,7 @@ redo:
                                &h->interrupt_callback, NULL,
                                h->protocol_whitelist, h->protocol_blacklist, h);
     if (ret < 0)
-        return ret;
+        goto fail;
 
     authstr = ff_http_auth_create_response(&s->proxy_auth_state, auth,
                                            path, "CONNECT");
@@ -2547,6 +2572,8 @@ fail:
 static int http_proxy_write(URLContext *h, const uint8_t *buf, int size)
 {
     HTTPContext *s = h->priv_data;
+    s->hd->flags &= ~AVIO_FLAG_NONBLOCK;
+    s->hd->flags |= h->flags & AVIO_FLAG_NONBLOCK;
     return ffurl_write(s->hd, buf, size);
 }
 
@@ -2570,6 +2597,8 @@ static int http_proxy_read(URLContext *h, uint8_t *buf, int size)
         s->buf_ptr += len;
         return len;
     }
+    s->hd->flags &= ~AVIO_FLAG_NONBLOCK;
+    s->hd->flags |= h->flags & AVIO_FLAG_NONBLOCK;
     return ffurl_read(s->hd, buf, size);
 }
 

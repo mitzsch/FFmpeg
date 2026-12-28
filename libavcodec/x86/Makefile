@@ -33,14 +33,14 @@ OBJS-$(CONFIG_MPEGVIDEOENCDSP)         += x86/mpegvideoencdsp_init.o
 X86ASM-OBJS-$(CONFIG_PIXBLOCKDSP)      += x86/pixblockdsp_init.o
 X86ASM-OBJS-$(CONFIG_QPELDSP)          += x86/qpeldsp_init.o
 X86ASM-OBJS-$(CONFIG_RV34DSP)          += x86/rv34dsp_init.o
-X86ASM-OBJS-$(CONFIG_VC1DSP)           += x86/vc1dsp_init.o x86/vc1dsp_mmx.o
+X86ASM-OBJS-$(CONFIG_VC1DSP)           += x86/vc1dsp_init.o
 X86ASM-OBJS-$(CONFIG_VIDEODSP)         += x86/videodsp_init.o
 X86ASM-OBJS-$(CONFIG_VP3DSP)           += x86/vp3dsp_init.o
 X86ASM-OBJS-$(CONFIG_VP8DSP)           += x86/vp8dsp_init.o
 OBJS-$(CONFIG_XMM_CLOBBER_TEST)        += x86/w64xmmtest.o
 
 # decoders/encoders
-X86ASM-OBJS-$(CONFIG_AAC_DECODER)      += x86/aacpsdsp_init.o          \
+X86ASM-OBJS-$(CONFIG_AACSBR)           += x86/aacpsdsp_init.o          \
                                           x86/sbrdsp_init.o
 X86ASM-OBJS-$(CONFIG_AAC_ENCODER)      += x86/aacencdsp_init.o
 X86ASM-OBJS-$(CONFIG_ADPCM_G722_DECODER) += x86/g722dsp_init.o
@@ -143,7 +143,7 @@ X86ASM-OBJS-$(CONFIG_VP8DSP)           += x86/vp8dsp.o                  \
                                           x86/vp8dsp_loopfilter.o
 
 # decoders/encoders
-X86ASM-OBJS-$(CONFIG_AAC_DECODER)      += x86/aacpsdsp.o                \
+X86ASM-OBJS-$(CONFIG_AACSBR)           += x86/aacpsdsp.o                \
                                           x86/sbrdsp.o
 X86ASM-OBJS-$(CONFIG_AAC_ENCODER)      += x86/aacencdsp.o
 X86ASM-OBJS-$(CONFIG_ADPCM_G722_DECODER) += x86/g722dsp.o

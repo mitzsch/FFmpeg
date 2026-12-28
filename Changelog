@@ -9,6 +9,22 @@ version <next>:
 - PCM PAMF decoder
 - Super Audio CD (SACD) demuxer
 - DSS variable rate SP (format 1) support
+- Added the ability to derive an AMF hwdevice from a Vulkan hwdevice
+- MIGraphX execution provider support for the ONNX Runtime DNN backend
+- VVC decoder supports 14- and 16-bit bitstreams
+- AC-4 parser
+- Add vf_pad_d3d12 filter
+- cc_dec: CEA-608 conformance fixes and a data_channel option
+- DSD planar (dsd_lsbf_planar, dsd_msbf_planar) encoders
+- DSF muxer
+- DRA parser, raw demuxer and MPEG-TS muxing and demuxing
+- Olympus DS2 demuxer and decoder
+- Grundig DSS SP support; the DSS SP decoder now decodes at 12000 Hz
+- Faster seeking with the H.264 QSV decoder
+- FLAC muxing in MOV
+- FLAC configuration support in CAF
+- VVC decoder supports multilayer bitstreams
+- eac3_frame_merge bitstream filter
 
 version 9.1:
 - ASTC image encoding and decoding via libastcenc, with .astc and KTX 1.0 muxers and demuxers
