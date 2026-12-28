@@ -1961,7 +1961,7 @@ static int qsvenc_fill_padding_area(AVFrame *frame, int new_w, int new_h)
 
                 av_memcpy_backptr(line_ptr,
                                   max_step[plane],
-                                  new_w - frame->width);
+                                  dwidth - swidth);
             }
         }
 
@@ -2061,9 +2061,15 @@ static int submit_frame(QSVEncContext *q, const AVFrame *frame,
         /* make a copy if the input is not padded as libmfx requires */
         /* and to make allocation continuous for data[0]/data[1] */
          if ((frame->height & (q->height_align - 1) || frame->linesize[0] & (q->width_align - 1)) ||
+             frame->linesize[0] < 0 ||
             ((frame->format == AV_PIX_FMT_NV12 || frame->format == AV_PIX_FMT_P010 || frame->format == AV_PIX_FMT_P012) &&
-             (frame->data[1] - frame->data[0] != frame->linesize[0] * FFALIGN(qf->frame->height, q->height_align)))) {
+             (frame->linesize[1] != frame->linesize[0] ||
+              frame->data[1] - frame->data[0] != frame->linesize[0] * FFALIGN(qf->frame->height, q->height_align)))) {
             int tmp_w, tmp_h;
+            if (qf->frame_is_input_ref) {
+                av_frame_unref(qf->frame);
+                qf->frame_is_input_ref = 0;
+            }
             qf->frame->height = tmp_h = FFALIGN(frame->height, q->height_align);
             qf->frame->width  = tmp_w = FFALIGN(frame->width, q->width_align);
 
@@ -2093,6 +2099,7 @@ static int submit_frame(QSVEncContext *q, const AVFrame *frame,
             ret = av_frame_replace(qf->frame, frame);
             if (ret < 0)
                 return ret;
+            qf->frame_is_input_ref = 1;
         }
 
         qf->surface.Info = q->param.mfx.FrameInfo;
@@ -2664,6 +2671,10 @@ int ff_qsv_encode(AVCodecContext *avctx, QSVEncContext *q,
         do {
             ret = MFXVideoCORE_SyncOperation(q->session, *qpkt.sync, 1000);
         } while (ret == MFX_WRN_IN_EXECUTION);
+        if (ret < 0) {
+            ret = ff_qsv_print_error(avctx, ret, "Error while encoding");
+            goto free;
+        }
 
         qpkt.pkt.dts  = av_rescale_q(qpkt.bs->DecodeTimeStamp, (AVRational){1, 90000}, avctx->time_base);
         qpkt.pkt.pts  = av_rescale_q(qpkt.bs->TimeStamp,       (AVRational){1, 90000}, avctx->time_base);
@@ -2685,7 +2696,8 @@ int ff_qsv_encode(AVCodecContext *avctx, QSVEncContext *q,
             av_log(avctx, AV_LOG_WARNING, "Unknown FrameType, set pict_type to AV_PICTURE_TYPE_NONE.\n");
         } else {
             av_log(avctx, AV_LOG_ERROR, "Invalid FrameType:%d.\n", qpkt.bs->FrameType);
-            return AVERROR_INVALIDDATA;
+            ret = AVERROR_INVALIDDATA;
+            goto free;
         }
 
         if (avctx->codec_id == AV_CODEC_ID_H264) {
@@ -2693,15 +2705,23 @@ int ff_qsv_encode(AVCodecContext *avctx, QSVEncContext *q,
             enc_info = (mfxExtAVCEncodedFrameInfo *)(*enc_buf);
             ff_encode_add_stats_side_data(&qpkt.pkt,
                 enc_info->QP * FF_QP2LAMBDA, NULL, 0, pict_type);
+        }
+
+        av_packet_move_ref(pkt, &qpkt.pkt);
+        *got_packet = 1;
+        ret = 0;
+
+free:
+        if (avctx->codec_id == AV_CODEC_ID_H264) {
+            enc_buf = qpkt.bs->ExtParam;
+            enc_info = (mfxExtAVCEncodedFrameInfo *)(*enc_buf);
             av_freep(&enc_info);
             av_freep(&enc_buf);
         }
         av_freep(&qpkt.bs);
         av_freep(&qpkt.sync);
-
-        av_packet_move_ref(pkt, &qpkt.pkt);
-
-        *got_packet = 1;
+        av_packet_unref(&qpkt.pkt);
+        return ret;
     }
 
     return 0;

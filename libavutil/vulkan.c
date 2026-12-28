@@ -913,6 +913,16 @@ int ff_vk_exec_add_dep_frame(FFVulkanContext *s, FFVkExecContext *e, AVFrame *f,
         if (!e->buf_deps[e->nb_buf_deps])
             return AVERROR(ENOMEM);
         e->nb_buf_deps++;
+
+        /* Freeing the frame needs its frames context, so hold that after it
+         * (deps are released in order), unless this pool belongs to it */
+        if (e->parent->owner != hwfc) {
+            av_assert1(e->nb_buf_deps < FF_VK_EXEC_MAX_BUF_DEPS);
+            e->buf_deps[e->nb_buf_deps] = av_buffer_ref(f->hw_frames_ctx);
+            if (!e->buf_deps[e->nb_buf_deps])
+                return AVERROR(ENOMEM);
+            e->nb_buf_deps++;
+        }
     }
 
     e->frame_deps[e->nb_frame_deps] = f;
@@ -2115,7 +2125,8 @@ int ff_vk_create_imageview(FFVulkanContext *s,
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
         .usage = vkfc->usage &
                  (~(VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR |
-                    VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR)),
+                    VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR |
+                    VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT)),
     };
     VkImageViewCreateInfo view_create_info = {
         .sType      = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
@@ -2170,7 +2181,8 @@ int ff_vk_create_imageviews_fmt(FFVulkanContext *s, FFVkExecContext *e,
             .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
             .usage = vkfc->usage &
                      (~(VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR |
-                        VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR)),
+                        VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR |
+                        VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT)),
         };
         VkImageViewCreateInfo view_create_info = {
             .sType      = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
@@ -2243,6 +2255,7 @@ void ff_vk_frame_barrier(FFVulkanContext *s, FFVkExecContext *e,
                          uint32_t              new_qf)
 {
     int found = -1;
+    uint32_t src_qf, dst_qf;
     AVVkFrame *vkf = (AVVkFrame *)pic->data[0];
     const int nb_images = ff_vk_count_images(vkf);
     for (int i = 0; i < e->nb_frame_deps; i++)
@@ -2251,6 +2264,9 @@ void ff_vk_frame_barrier(FFVulkanContext *s, FFVkExecContext *e,
                 found = i;
             break;
         }
+
+    src_qf = found >= 0 ? e->queue_family_dst[found] : vkf->queue_family[0];
+    dst_qf = ff_vk_barrier_dst_qf(src_qf, new_qf);
 
     /* Earlier submissions are ordered by the frame's semaphore, which makes
      * their writes available and visible, so only accesses recorded in this
@@ -2265,8 +2281,8 @@ void ff_vk_frame_barrier(FFVulkanContext *s, FFVkExecContext *e,
             .dstAccessMask = new_access,
             .oldLayout = found >= 0 ? e->layout_dst[found] : vkf->layout[0],
             .newLayout = new_layout,
-            .srcQueueFamilyIndex = found >= 0 ? e->queue_family_dst[found] : vkf->queue_family[0],
-            .dstQueueFamilyIndex = new_qf,
+            .srcQueueFamilyIndex = src_qf,
+            .dstQueueFamilyIndex = dst_qf,
             .image = vkf->img[i],
             .subresourceRange = (VkImageSubresourceRange) {
                 .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,

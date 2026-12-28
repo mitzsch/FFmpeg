@@ -195,8 +195,14 @@ static int get_buffer(AVCodecContext *avctx, AVFrame *frame, int flags)
     default:
         return -1;
     }
+    if (!new)
+        return AVERROR(ENOMEM);
 
-    av_frame_copy_props(new, frame);
+    int ret = av_frame_copy_props(new, frame);
+    if (ret < 0) {
+        av_frame_free(&new);
+        return ret;
+    }
     av_frame_unref(frame);
     av_frame_move_ref(frame, new);
     av_frame_free(&new);
@@ -353,6 +359,7 @@ static av_cold int movie_common_init(AVFilterContext *ctx)
         movie->max_stream_index = FFMAX(movie->max_stream_index, st->index);
         movie->st[i].discontinuity_threshold =
             av_rescale_q(movie->discontinuity_threshold, AV_TIME_BASE_Q, st->time_base);
+        movie->st[i].last_pts = AV_NOPTS_VALUE;
 
         movie->st[i].frame = av_frame_alloc();
         if (!movie->st[i].frame)
@@ -557,7 +564,10 @@ static int decode_packet(AVFilterContext *ctx, int i)
             }
             st->last_pts = frame->pts;
         }
-        ret = ff_filter_frame(outlink, av_frame_clone(frame));
+        AVFrame *out = av_frame_clone(frame);
+        if (!out)
+            return AVERROR(ENOMEM);
+        ret = ff_filter_frame(outlink, out);
         if (ret < 0)
             return ret;
         if (ret == 0)
@@ -607,7 +617,9 @@ static int activate(AVFilterContext *ctx)
         for (int i = 0; i < ctx->nb_outputs; i++) {
             if (!movie->st[i].eof) {
                 ret = decode_packet(ctx, i);
-                if (ret <= 0)
+                if (ret < 0)
+                    return ret;
+                if (ret == 0)
                     movie->st[i].eof = 1;
             }
             nb_eofs += movie->st[i].eof == 1;
@@ -626,7 +638,9 @@ static int activate(AVFilterContext *ctx)
         } else {
             for (int i = 0; i < ctx->nb_outputs; i++) {
                 if (movie->st[i].eof) {
-                    ff_outlink_set_status(ctx->outputs[i], AVERROR_EOF, movie->st[i].last_pts);
+                    int64_t pts = movie->st[i].last_pts;
+                    ff_outlink_set_status(ctx->outputs[i], AVERROR_EOF,
+                                          pts == AV_NOPTS_VALUE ? 0 : pts);
                     nb_eofs++;
                 }
             }

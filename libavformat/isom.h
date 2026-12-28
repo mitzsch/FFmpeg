@@ -45,8 +45,47 @@ extern const AVCodecTag ff_codec_movaudio_tags[];
 extern const AVCodecTag ff_codec_movsubtitle_tags[];
 extern const AVCodecTag ff_codec_movdata_tags[];
 
-int ff_mov_iso639_to_lang(const char lang[4], int mp4);
+/* ISO/IEC 14496-1 objectTypeIndication of an MPEG-2 video profile, from
+ * 0x60 (Simple) to 0x65 (4:2:2); Main when the profile is unknown. */
+static inline int ff_mp4_mpeg2_object_type(int profile)
+{
+    return profile >= AV_PROFILE_MPEG2_422 && profile <= AV_PROFILE_MPEG2_SIMPLE ?
+           0x65 - profile : 0x61;
+}
+
+#define MOV_LANG_UND 0x55c4 /* packed "und" */
+
+/**
+ * Pack a lowercase ISO 639-1 or ISO 639-2 code as ISO 639-2/T.
+ *
+ * @return the packed 15-bit code, or -1 if the input cannot be packed.
+ */
+int ff_mov_pack_lang(const char lang[4]);
+
+/**
+ * Map a Macintosh or packed language code to ISO 639-2/B when known.
+ *
+ * @param to receives the null-terminated three-letter code, or an empty string.
+ * @return 1 if the code was mapped or unpacked, or 0 otherwise.
+ */
 int ff_mov_lang_to_iso639(unsigned code, char to[4]);
+
+#define FF_AMR_CONFIG_ATOM_SIZE 17
+
+int ff_amr_write_config_atom(AVIOContext *pb,
+                             enum AVCodecID codec_id,
+                             int quicktime);
+
+/**
+ * Check that an AMR packet holds one RFC 4867 frame per channel.
+ * The MOV muxer historically allows a short final AMR-NB frame.
+ *
+ * @return 0 on success, AVERROR_INVALIDDATA for a missing or invalid frame,
+ *         or AVERROR_PATCHWELCOME if more data follows the frame block.
+ */
+int ff_amr_check_frame_block(enum AVCodecID codec_id,
+                             const uint8_t *buf, int size,
+                             int channels);
 
 struct AVAESCTR;
 
@@ -56,7 +95,8 @@ struct AVAESCTR;
  */
 
 typedef struct MOVTimeToSample {
-    unsigned int count;
+    uint8_t present; ///< timing supplied for this coded sample
+    uint8_t run_start;      ///< first sample of a trun
     unsigned int duration;
     int offset;
 } MOVTimeToSample;
@@ -75,11 +115,41 @@ typedef struct MOVStsc {
     int first;
     int count;
     int id;
+    int index; ///< first index entry of these chunks or fragment, INT_MAX if none
 } MOVStsc;
+
+typedef enum MOVComponentType {
+    /* ISO/IEC 23001-17 Table 1 */
+    MOV_CMPD_TYPE_MONOCHROME = 0,
+} MOVComponentType;
+
+typedef struct MOVCmpd {
+    uint32_t component_count;
+    uint16_t *component_types;
+} MOVCmpd;
+
+typedef struct MOVUnccComponent {
+    uint16_t component_index;
+    uint16_t component_bit_depth;
+    uint8_t component_format;
+    uint8_t component_align_size;
+} MOVUnccComponent;
+
+typedef struct MOVUncc {
+    uint8_t version;
+    uint32_t profile;
+    uint32_t component_count;
+    MOVUnccComponent *components;
+    uint8_t sampling_type, interleave_type, block_size;
+    uint32_t pixel_size, row_align_size, tile_align_size;
+    uint32_t num_tile_cols_minus_one, num_tile_rows_minus_one;
+    uint8_t block_flags;
+} MOVUncc;
 
 typedef struct MOVElst {
     int64_t duration;
     int64_t time;
+    int64_t presentation_start; ///< start on the track timeline, or INT64_MAX until mapped
     float rate;
 } MOVElst;
 
@@ -149,15 +219,15 @@ typedef struct MOVFragmentStreamInfo {
     int64_t first_tfra_pts;
     int64_t tfdt_dts;
     int64_t next_trun_dts;
-    // Index of the first sample/trun in the fragment.
+    // Index of the first sample in the fragment.
     int index_base;
-    int index_entry;
     MOVEncryptionIndex *encryption_index;
     int stsd_id; // current fragment stsd_id
 } MOVFragmentStreamInfo;
 
 typedef struct MOVFragmentIndexItem {
     int64_t moof_offset;
+    int64_t moof_end;
     int headers_read;
     int current;
     int nb_stream_info;
@@ -175,7 +245,27 @@ typedef struct MOVFragmentIndex {
 typedef struct MOVIndexRange {
     int64_t start;
     int64_t end;
+    int64_t media_start, media_end;
+    int64_t presentation_start;
+    int64_t dts_offset;
+    int64_t first_dts;          ///< earliest decode time when continuing a GOP across edits
+    int64_t duration;           ///< edit duration in movie ticks, or track ticks with best_fit_ts
+    int buffer_preroll;         ///< the next forward audio edit may reuse the last packet on a pipe
 } MOVIndexRange;
+
+/* Repeated edits can present the same coded sample at different times. */
+typedef struct MOVSampleCursor {
+    const MOVIndexRange *range;
+    int index;                  ///< entry in the coded sample index
+} MOVSampleCursor;
+
+typedef struct MOVSampleDescription {
+    uint32_t *palette;
+    uint8_t *extradata;
+    int extradata_size;
+    struct AVVorbisParseContext *vorbis_parse;
+    int sample_rate, frame_size;
+} MOVSampleDescription;
 
 typedef struct MOVStreamContext {
     AVIOContext *pb;
@@ -199,14 +289,17 @@ typedef struct MOVStreamContext {
     MOVCtts *ctts_data;
     unsigned int stsc_count;
     MOVStsc *stsc_data;
-    unsigned int stsc_index;
-    int stsc_sample;
+    unsigned int stsc_allocated_size; ///< with fragment runs appended
+    unsigned int stsc_fragment_count; ///< fragment runs after the original chunk runs
+    unsigned int stsc_index; ///< stsc entry of the last sample description lookup
     unsigned int stps_count;
     unsigned *stps_data;  ///< partial sync sample for mpeg-2 open gop
+    MOVCmpd *cmpd;
+    MOVUncc *uncc;
     MOVElst *elst_data;
     unsigned int elst_count;
-    int tts_index;
-    int tts_sample;
+    int elst_updated;       ///< a fragment of a QuickTime file updated the edit list
+    int elst_samples;       ///< mapped sample count, -1 to rebuild, INT_MAX if appends need no remapping
     unsigned int sample_size; ///< may contain value calculated from stsd or value from stsz atom
     unsigned int stsz_sample_size; ///< always contains sample size from stsz atom
     unsigned int sample_count;
@@ -217,10 +310,21 @@ typedef struct MOVStreamContext {
     int time_scale;
     int64_t time_offset;  ///< time offset of the edit list entries
     int64_t min_corrected_pts;  ///< minimum Composition time shown by the edits excluding empty edits.
-    int current_sample;
-    int64_t current_index;
+    int stbl_index_entries; ///< initial index entries
+    int64_t stbl_end; ///< DTS after the initial sample table
+    int64_t media_duration; ///< known media duration before edit mapping
+    int64_t first_frag_offset; ///< earliest fragment indexed for this track by SIDX or decode-time TFRA
+    int64_t edit_read_end; ///< latest finite edit media end
+    MOVSampleCursor current;
+    int seek_pending; ///< The sample selected by a seek has not been read yet.
+    int tfra_uses_edit_offset;  ///< TFRA + time_offset agreed with the fragment decode time
+    int64_t last_edit_dts;      ///< last video DTS returned while the fragment edit map grows
+    int64_t last_shown_dts;     ///< DTS of the last video packet not discarded
+    int packet_skip;                ///< leading skip goes in packet side data
+    PacketList edit_preroll;
     MOVIndexRange* index_ranges;
-    MOVIndexRange* current_index_range;
+    MOVIndexRange *index_tail;      ///< terminating range for samples indexed after the edits
+    const MOVIndexRange *open_edit; ///< the last edit, when it also maps the samples indexed later
     unsigned int bytes_per_frame;
     unsigned int samples_per_frame;
     int dv_audio_container;
@@ -236,8 +340,6 @@ typedef struct MOVStreamContext {
     int h_spacing;        ///< pasp hSpacing
     int v_spacing;        ///< pasp vSpacing
     int dts_shift;        ///< dts shift when ctts is negative
-    uint32_t palette[256];
-    int has_palette;
     int64_t data_size;
     uint32_t tmcd_flags;  ///< tmcd track flags
     uint8_t tmcd_nb_frames;  ///< tmcd number of frames per tick / second
@@ -248,20 +350,20 @@ typedef struct MOVStreamContext {
     MOVSbgp *sync_group;
     uint8_t *sgpd_sync;
     uint32_t sgpd_sync_count;
-    int32_t *sample_offsets;
     int sample_offsets_count;
     int *open_key_samples;
     int open_key_samples_count;
     uint32_t min_sample_duration;
+    int stored_time_scale; ///< best_fit_ts: time scale the sample table was moved from, 0 if it was not
 
     int nb_frames_for_fps;
     int64_t duration_for_fps;
 
-    /** extradata array (and size) for multiple stsd */
-    uint8_t **extradata;
-    int *extradata_size;
-    int last_stsd_index;
+    MOVSampleDescription *stsd_data;
     int stsd_count;
+    MOVSampleDescription *last_stsd; ///< description last sent to the decoder
+    const uint32_t *last_palette; ///< palette last sent, NULL after a seek
+    int64_t vorbis_next_index; ///< next media sample for which block history applies
     int stsd_gama_trc;  ///< transfer from the gama atom of the sample description being read
     int stsd_colr_trc;  ///< the colr atom of the sample description being read sets the transfer
     int stsd_version;
@@ -280,10 +382,15 @@ typedef struct MOVStreamContext {
 
     uint32_t format;
 
+    int64_t sidx_end;  ///< indexed presentation endpoint in track ticks
     int has_sidx;  // If there is an sidx entry for this stream.
     struct {
         struct AVAESCTR* aes_ctr;
         struct AVAES *aes_ctx;
+        MOVFragmentStreamInfo **sample_frags; ///< fragment of each indexed sample
+        unsigned int sample_frags_allocated_size;
+        int sample_frags_count;
+        int default_is_protected;
         unsigned int per_sample_iv_size;  // Either 0, 8, or 16.
         AVEncryptionInfo *default_encrypted_sample;
         MOVEncryptionIndex *encryption_index;
@@ -291,7 +398,14 @@ typedef struct MOVStreamContext {
 
     struct IAMFDemuxContext *iamf;
     int iamf_stream_offset;
+    struct HEIFItemExtent *heif_extents;
+    int nb_heif_extents;
 } MOVStreamContext;
+
+typedef struct HEIFItemExtent {
+    int64_t offset;
+    int64_t length;
+} HEIFItemExtent;
 
 typedef struct HEIFItemRef {
     uint32_t type;
@@ -308,8 +422,8 @@ typedef struct HEIFItem {
     int flags;
     char *name;
     int item_id;
-    int64_t extent_length;
-    int64_t extent_offset;
+    HEIFItemExtent *extents;
+    int nb_extents;
     int width;
     int height;
     int rotation;
@@ -319,6 +433,7 @@ typedef struct HEIFItem {
     int is_gainmap;
     int is_alpha;
     int is_idat_relative;
+    int has_implied_length;  // last extent runs to the end of its container (ISO/IEC 14496-12 8.11.3.1)
     AVExifMetadata ifd;
     uint8_t *icc_profile;
     size_t icc_profile_size;
@@ -352,16 +467,18 @@ typedef struct MOVContext {
     MOVTrackExt *trex_data;
     unsigned trex_count;
     int itunes_metadata;  ///< metadata are itunes style
+    AVDictionary *udta_fallback; ///< movie loci and date, used when no other box has them
     int handbrake_version;
     int *chapter_tracks;
     unsigned int nb_chapter_tracks;
     int use_absolute_path;
     int ignore_editlist;
+    int best_fit_ts;
     int advanced_editlist;
-    int advanced_editlist_autodisabled;
     int ignore_chapters;
     int seek_individually;
     int64_t next_root_atom; ///< offset of the next root atom
+    int64_t continued_at;   ///< next_root_atom at which more data was found
     int export_all;
     int export_xmp;
     int *bitrates;          ///< bitrates read before streams creation
@@ -400,6 +517,7 @@ typedef struct MOVContext {
     HEIFGroup *heif_group;
     int nb_heif_group;
     int64_t idat_offset;
+    int64_t idat_size;
     int interleaved_read;
     AVDictionary* decryption_keys;
     unsigned heif_icc_profile_items;
@@ -481,9 +599,42 @@ void ff_mp4_parse_es_descr(AVIOContext *pb, int *es_id);
      (tag) == MKTAG('A', 'V', 'i', 'n'))
 
 
+/* Read an ES descriptor, optionally preceded by version and flags. */
 int ff_mov_read_esds(AVFormatContext *fc, AVIOContext *pb);
+/* Read the WAVEFORMATEX of a MOV wave atom or CAF cookie, keeping the codec tag. */
+int ff_mov_read_wfex(AVFormatContext *fc, AVIOContext *pb, AVCodecParameters *par, int size);
+int ff_mov_audio_sample_rate(const AVCodecParameters *par);
+
+/** These codecs can signal a shorter block than the nominal packet size. */
+static inline int ff_mov_has_variable_frame_size(enum AVCodecID id)
+{
+    return id == AV_CODEC_ID_FLAC || id == AV_CODEC_ID_ALAC ||
+           id == AV_CODEC_ID_OPUS || id == AV_CODEC_ID_VORBIS;
+}
+
+/**
+ * Decoded length of an audio packet, read from its coded frame headers or
+ * else derived from the codec parameters.
+ *
+ * Pass NULL for pkt to get the nominal MOV frame size from the codec parameters.
+ * For Vorbis, pass every packet of the active configuration in decode order.
+ * @return the decoded sample count at par->sample_rate, or 0 if it is
+ *         unknown or exceeds INT_MAX
+ */
+int ff_mov_packet_samples(AVCodecParameters *par, const AVPacket *pkt,
+                          struct AVVorbisParseContext **vorbis);
 
 int ff_mov_read_stsd_entries(MOVContext *c, AVIOContext *pb, int entries);
+
+/** Locate STREAMINFO in raw or native FLAC extradata for muxing. */
+const uint8_t *ff_isom_flac_streaminfo(const uint8_t *data, int64_t size);
+
+/** Read STREAMINFO from a dfLa payload, excluding the atom header. */
+int ff_isom_read_dfla(void *logctx, AVCodecParameters *par, AVIOContext *pb, int64_t size);
+
+/** Write a dfLa box from a validated FLAC STREAMINFO block. */
+int ff_isom_write_dfla(AVIOContext *pb, const uint8_t *streaminfo);
+
 void ff_mov_write_chan(AVIOContext *pb, int64_t channel_layout);
 
 #define FF_MOV_FLAG_MFRA_AUTO -1

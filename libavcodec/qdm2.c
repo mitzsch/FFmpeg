@@ -43,13 +43,13 @@
 #define BITSTREAM_READER_LE
 #include "avcodec.h"
 #include "get_bits.h"
-#include "bytestream.h"
 #include "codec_internal.h"
 #include "decode.h"
 #include "mpegaudio.h"
 #include "mpegaudiodsp.h"
 
 #include "qdm2_tablegen.h"
+#include "qdesign.h"
 
 #define QDM2_LIST_ADD(list, size, packet) \
 do { \
@@ -75,8 +75,6 @@ do { \
 
 #define SAMPLES_NEEDED_2(why) \
      av_log (NULL,AV_LOG_INFO,"This file triggers some missing code. Please contact the developers.\nPosition: %s\n",why);
-
-#define QDM2_MAX_FRAME_SIZE 512
 
 typedef int8_t sb_int8_array[2][30][64];
 
@@ -109,7 +107,7 @@ typedef struct FFTTone {
 } FFTTone;
 
 typedef struct FFTCoefficient {
-    int16_t sub_packet;
+    uint16_t next;
     uint8_t channel;
     int16_t offset;
     int16_t exp;
@@ -153,10 +151,11 @@ typedef struct QDM2Context {
     FFTTone fft_tones[1000];
     int fft_tone_start;
     int fft_tone_end;
-    FFTCoefficient fft_coefs[1000];
+    FFTCoefficient fft_coefs[1 + 1000]; // index 0 marks the end of a list
     int fft_coefs_index;
-    int fft_coefs_min_index[5];
-    int fft_coefs_max_index[5];
+    struct {
+        uint16_t first, last;
+    } fft_coef_list[5][16]; // indexed by duration and synthesis subpacket
     int fft_level_exp[6];
     AVTXContext *rdft_ctx;
     av_tx_fn rdft_fn;
@@ -1303,16 +1302,28 @@ static void qdm2_fft_init_coefficient(QDM2Context *q, int sub_packet,
                                       int offset, int duration, int channel,
                                       int exp, int phase)
 {
-    if (q->fft_coefs_min_index[duration] < 0)
-        q->fft_coefs_min_index[duration] = q->fft_coefs_index;
+    FFTCoefficient *coef;
+    int index, last;
 
-    q->fft_coefs[q->fft_coefs_index].sub_packet =
-        ((sub_packet >= 16) ? (sub_packet - 16) : sub_packet);
-    q->fft_coefs[q->fft_coefs_index].channel = channel;
-    q->fft_coefs[q->fft_coefs_index].offset  = offset;
-    q->fft_coefs[q->fft_coefs_index].exp     = exp;
-    q->fft_coefs[q->fft_coefs_index].phase   = phase;
-    q->fft_coefs_index++;
+    if (sub_packet >= 16)
+        sub_packet -= 16;
+    if ((unsigned)sub_packet >= 16)
+        return;
+
+    index = ++q->fft_coefs_index;
+    coef = &q->fft_coefs[index];
+    coef->next    = 0;
+    coef->channel = channel;
+    coef->offset  = offset;
+    coef->exp     = exp;
+    coef->phase   = phase;
+
+    last = q->fft_coef_list[duration][sub_packet].last;
+    if (last)
+        q->fft_coefs[last].next = index;
+    else
+        q->fft_coef_list[duration][sub_packet].first = index;
+    q->fft_coef_list[duration][sub_packet].last = index;
 }
 
 static int qdm2_fft_decode_tones(QDM2Context *q, int duration,
@@ -1394,7 +1405,7 @@ static int qdm2_fft_decode_tones(QDM2Context *q, int duration,
         if (q->frequency_range > (local_int_14 + 1)) {
             int sub_packet = (local_int_20 + local_int_28);
 
-            if (q->fft_coefs_index + stereo >= FF_ARRAY_ELEMS(q->fft_coefs))
+            if (q->fft_coefs_index + 1 + stereo >= FF_ARRAY_ELEMS(q->fft_coefs))
                 return AVERROR_INVALIDDATA;
 
             qdm2_fft_init_coefficient(q, sub_packet, offset, duration,
@@ -1418,10 +1429,8 @@ static int qdm2_decode_fft_packets(QDM2Context *q)
     if (!q->sub_packet_list_B[0].packet)
         return AVERROR_INVALIDDATA;
 
-    /* reset minimum indexes for FFT coefficients */
     q->fft_coefs_index = 0;
-    for (i = 0; i < 5; i++)
-        q->fft_coefs_min_index[i] = -1;
+    memset(q->fft_coef_list, 0, sizeof(q->fft_coef_list));
 
     /* process subpackets ordered by type, largest type first */
     for (i = 0, max = 256; i < q->sub_packets_B; i++) {
@@ -1462,28 +1471,18 @@ static int qdm2_decode_fft_packets(QDM2Context *q)
         if ((type >= 17 && type < 24) || (type >= 33 && type < 40)) {
             int duration = q->sub_sampling + 5 - (type & 15);
 
-            if (duration >= 0 && duration < 4)
+            if (duration >= 0 && duration < 5)
                 qdm2_fft_decode_tones(q, duration, &gb, unknown_flag);
         } else if (type == 31) {
-            for (j = 0; j < 4; j++)
+            for (j = 0; j < 5; j++)
                 qdm2_fft_decode_tones(q, j, &gb, unknown_flag);
         } else if (type == 46) {
             for (j = 0; j < 6; j++)
                 q->fft_level_exp[j] = get_bits(&gb, 6);
-            for (j = 0; j < 4; j++)
+            for (j = 0; j < 5; j++)
                 qdm2_fft_decode_tones(q, j, &gb, unknown_flag);
         }
     } // Loop on B packets
-
-    /* calculate maximum indexes for FFT coefficients */
-    for (i = 0, j = -1; i < 5; i++)
-        if (q->fft_coefs_min_index[i] >= 0) {
-            if (j >= 0)
-                q->fft_coefs_max_index[j] = q->fft_coefs_min_index[i];
-            j = i;
-        }
-    if (j >= 0)
-        q->fft_coefs_max_index[j] = q->fft_coefs_index;
 
     return 0;
 }
@@ -1545,24 +1544,21 @@ static void qdm2_fft_tone_synthesizer(QDM2Context *q, int sub_packet)
 
 
     /* apply FFT tones with duration 4 (1 FFT period) */
-    if (q->fft_coefs_min_index[4] >= 0)
-        for (i = q->fft_coefs_min_index[4]; i < q->fft_coefs_max_index[4]; i++) {
-            float level;
-            AVComplexFloat c;
+    for (i = q->fft_coef_list[4][sub_packet].first; i; i = q->fft_coefs[i].next) {
+        float level;
+        AVComplexFloat c;
 
-            if (q->fft_coefs[i].sub_packet != sub_packet)
-                break;
+        ch = (q->channels == 1) ? 0 : q->fft_coefs[i].channel;
+        level = (q->fft_coefs[i].exp < 0) ? 0.0 : fft_tone_level_table[q->superblocktype_2_3 ? 0 : 1][q->fft_coefs[i].exp & 63];
 
-            ch = (q->channels == 1) ? 0 : q->fft_coefs[i].channel;
-            level = (q->fft_coefs[i].exp < 0) ? 0.0 : fft_tone_level_table[q->superblocktype_2_3 ? 0 : 1][q->fft_coefs[i].exp & 63];
-
-            c.re = level * cos(q->fft_coefs[i].phase * iscale);
-            c.im = level * sin(q->fft_coefs[i].phase * iscale);
-            q->fft.complex[ch][q->fft_coefs[i].offset + 0].re += c.re;
-            q->fft.complex[ch][q->fft_coefs[i].offset + 0].im += c.im;
-            q->fft.complex[ch][q->fft_coefs[i].offset + 1].re -= c.re;
-            q->fft.complex[ch][q->fft_coefs[i].offset + 1].im -= c.im;
-        }
+        c.re = level * cos(q->fft_coefs[i].phase * iscale);
+        c.im = level * sin(q->fft_coefs[i].phase * iscale);
+        q->fft.complex[ch][q->fft_coefs[i].offset + 0].re += c.re;
+        q->fft.complex[ch][q->fft_coefs[i].offset + 0].im += c.im;
+        q->fft.complex[ch][q->fft_coefs[i].offset + 1].re -= c.re;
+        q->fft.complex[ch][q->fft_coefs[i].offset + 1].im -= c.im;
+    }
+    q->fft_coef_list[4][sub_packet].first = 0;
 
     /* generate existing FFT tones */
     for (i = q->fft_tone_end; i != q->fft_tone_start; ) {
@@ -1571,38 +1567,34 @@ static void qdm2_fft_tone_synthesizer(QDM2Context *q, int sub_packet)
     }
 
     /* create and generate new FFT tones with duration 0 (long) to 3 (short) */
-    for (i = 0; i < 4; i++)
-        if (q->fft_coefs_min_index[i] >= 0) {
-            for (j = q->fft_coefs_min_index[i]; j < q->fft_coefs_max_index[i]; j++) {
-                int offset, four_i;
-                FFTTone tone;
+    for (i = 0; i < 4; i++) {
+        for (j = q->fft_coef_list[i][sub_packet].first; j; j = q->fft_coefs[j].next) {
+            int offset, four_i;
+            FFTTone tone;
 
-                if (q->fft_coefs[j].sub_packet != sub_packet)
-                    break;
+            four_i = (4 - i);
+            offset = q->fft_coefs[j].offset >> four_i;
+            ch = (q->channels == 1) ? 0 : q->fft_coefs[j].channel;
 
-                four_i = (4 - i);
-                offset = q->fft_coefs[j].offset >> four_i;
-                ch = (q->channels == 1) ? 0 : q->fft_coefs[j].channel;
+            if (offset < q->frequency_range) {
+                if (offset < 2)
+                    tone.cutoff = offset;
+                else
+                    tone.cutoff = (offset >= 60) ? 3 : 2;
 
-                if (offset < q->frequency_range) {
-                    if (offset < 2)
-                        tone.cutoff = offset;
-                    else
-                        tone.cutoff = (offset >= 60) ? 3 : 2;
+                tone.level = (q->fft_coefs[j].exp < 0) ? 0.0 : fft_tone_level_table[q->superblocktype_2_3 ? 0 : 1][q->fft_coefs[j].exp & 63];
+                tone.complex = &q->fft.complex[ch][offset];
+                tone.table = fft_tone_sample_table[i][q->fft_coefs[j].offset - (offset << four_i)];
+                tone.phase = 64 * q->fft_coefs[j].phase - (offset << 8) - 128;
+                tone.phase_shift = (2 * q->fft_coefs[j].offset + 1) << (7 - four_i);
+                tone.duration = i;
+                tone.time_index = 0;
 
-                    tone.level = (q->fft_coefs[j].exp < 0) ? 0.0 : fft_tone_level_table[q->superblocktype_2_3 ? 0 : 1][q->fft_coefs[j].exp & 63];
-                    tone.complex = &q->fft.complex[ch][offset];
-                    tone.table = fft_tone_sample_table[i][q->fft_coefs[j].offset - (offset << four_i)];
-                    tone.phase = 64 * q->fft_coefs[j].phase - (offset << 8) - 128;
-                    tone.phase_shift = (2 * q->fft_coefs[j].offset + 1) << (7 - four_i);
-                    tone.duration = i;
-                    tone.time_index = 0;
-
-                    qdm2_fft_generate_tone(q, &tone);
-                }
+                qdm2_fft_generate_tone(q, &tone);
             }
-            q->fft_coefs_min_index[i] = j;
         }
+        q->fft_coef_list[i][sub_packet].first = 0;
+    }
 }
 
 static void qdm2_calculate_fft(QDM2Context *q, int channel, int sub_packet)
@@ -1682,82 +1674,17 @@ static av_cold int qdm2_decode_init(AVCodecContext *avctx)
 {
     static AVOnce init_static_once = AV_ONCE_INIT;
     QDM2Context *s = avctx->priv_data;
-    int ret, tmp_val, tmp, size;
+    int ret, tmp_val, tmp;
     float scale = 1.0f / 2.0f;
-    GetByteContext gb;
+    QDesignConfig config;
 
-    /* extradata parsing
-
-    Structure:
-    wave {
-        frma (QDM2)
-        QDCA
-        QDCP
-    }
-
-    32  size (including this field)
-    32  tag (=frma)
-    32  type (=QDM2 or QDMC)
-
-    32  size (including this field, in bytes)
-    32  tag (=QDCA) // maybe mandatory parameters
-    32  unknown (=1)
-    32  channels (=2)
-    32  samplerate (=44100)
-    32  bitrate (=96000)
-    32  block size (=4096)
-    32  frame size (=256) (for one channel)
-    32  packet size (=1300)
-
-    32  size (including this field, in bytes)
-    32  tag (=QDCP) // maybe some tuneable parameters
-    32  float1 (=1.0)
-    32  zero ?
-    32  float2 (=1.0)
-    32  float3 (=1.0)
-    32  unknown (27)
-    32  unknown (8)
-    32  zero ?
-    */
-
-    if (!avctx->extradata || (avctx->extradata_size < 48)) {
-        av_log(avctx, AV_LOG_ERROR, "extradata missing or truncated\n");
+    if (!ff_qdesign_read_extradata(&config, AV_CODEC_ID_QDM2,
+                                   avctx->extradata, avctx->extradata_size)) {
+        av_log(avctx, AV_LOG_ERROR, "Invalid QDesign configuration\n");
         return AVERROR_INVALIDDATA;
     }
 
-    bytestream2_init(&gb, avctx->extradata, avctx->extradata_size);
-
-    while (bytestream2_get_bytes_left(&gb) > 8) {
-        if (bytestream2_peek_be64u(&gb) == (((uint64_t)MKBETAG('f','r','m','a') << 32) |
-                                            (uint64_t)MKBETAG('Q','D','M','2')))
-            break;
-        bytestream2_skipu(&gb, 1);
-    }
-
-    if (bytestream2_get_bytes_left(&gb) < 44) {
-        av_log(avctx, AV_LOG_ERROR, "not enough extradata (%i)\n",
-               bytestream2_get_bytes_left(&gb));
-        return AVERROR_INVALIDDATA;
-    }
-
-    bytestream2_skipu(&gb, 8);
-    size = bytestream2_get_be32u(&gb);
-
-    if (size > bytestream2_get_bytes_left(&gb)) {
-        av_log(avctx, AV_LOG_ERROR, "extradata size too small, %i < %i\n",
-               bytestream2_get_bytes_left(&gb), size);
-        return AVERROR_INVALIDDATA;
-    }
-
-    av_log(avctx, AV_LOG_DEBUG, "size: %d\n", size);
-    if (bytestream2_get_be32u(&gb) != MKBETAG('Q','D','C','A')) {
-        av_log(avctx, AV_LOG_ERROR, "invalid extradata, expecting QDCA\n");
-        return AVERROR_INVALIDDATA;
-    }
-
-    bytestream2_skipu(&gb, 4);
-
-    s->nb_channels = s->channels = bytestream2_get_be32u(&gb);
+    s->nb_channels = s->channels = config.channels;
     if (s->channels <= 0 || s->channels > MPA_MAX_CHANNELS) {
         av_log(avctx, AV_LOG_ERROR, "Invalid number of channels\n");
         return AVERROR_INVALIDDATA;
@@ -1765,11 +1692,11 @@ static av_cold int qdm2_decode_init(AVCodecContext *avctx)
     av_channel_layout_uninit(&avctx->ch_layout);
     av_channel_layout_default(&avctx->ch_layout, s->channels);
 
-    avctx->sample_rate = bytestream2_get_be32u(&gb);
-    avctx->bit_rate    = bytestream2_get_be32u(&gb);
-    s->group_size      = bytestream2_get_be32u(&gb);
-    s->fft_size        = bytestream2_get_be32u(&gb);
-    s->checksum_size   = bytestream2_get_be32u(&gb);
+    avctx->sample_rate = config.sample_rate;
+    avctx->bit_rate    = config.bit_rate;
+    s->group_size      = config.group_size;
+    s->fft_size        = config.fft_size;
+    s->checksum_size   = config.block_size;
     if (s->checksum_size >= 1U << 28 || s->checksum_size <= 1) {
         av_log(avctx, AV_LOG_ERROR, "data block size invalid (%u)\n", s->checksum_size);
         return AVERROR_INVALIDDATA;
@@ -1785,10 +1712,8 @@ static av_cold int qdm2_decode_init(AVCodecContext *avctx)
 
     // something like max decodable tones
     s->group_order = av_log2(s->group_size) + 1;
-    s->frame_size = s->group_size / 16; // 16 iterations per super block
-
-    if (s->frame_size > QDM2_MAX_FRAME_SIZE)
-        return AVERROR_INVALIDDATA;
+    s->frame_size = config.frame_size / QDM2_FRAMES_PER_BLOCK;
+    avctx->frame_size = config.frame_size;
 
     s->sub_sampling = s->fft_order - 7;
     s->frequency_range = 255 / (1 << (2 - s->sub_sampling));

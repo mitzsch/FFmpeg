@@ -147,7 +147,9 @@ static int get_log_bin_abs(float in, int w)
 
 static int get_log_bin_sign(float in, int w)
 {
-    return (w / 2) + FFSIGN(in) * lrintf(av_clipf(1.f + log10f(fabsf(in)) / 6.f, 0.f, 1.f) * (w / 2));
+    int bin = (w / 2) + FFSIGN(in) * lrintf(av_clipf(1.f + log10f(fabsf(in)) / 6.f, 0.f, 1.f) * (w / 2));
+
+    return FFMIN(bin, w - 1);
 }
 
 static int config_output(AVFilterLink *outlink)
@@ -411,8 +413,8 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
                 float *cb = &s->combine_buffer[3 * n];
 
                 s->out->data[0][s->ypos * s->out->linesize[0] + n] = cb[0];
-                s->out->data[1][s->ypos * s->out->linesize[1] + n] = cb[1];
-                s->out->data[2][s->ypos * s->out->linesize[2] + n] = cb[2];
+                s->out->data[1][s->ypos * s->out->linesize[1] + n] = av_clip_uint8(cb[1]);
+                s->out->data[2][s->ypos * s->out->linesize[2] + n] = av_clip_uint8(cb[2]);
                 s->out->data[3][s->ypos * s->out->linesize[3] + n] = 255;
             }
         }

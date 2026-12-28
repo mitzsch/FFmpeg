@@ -26,12 +26,21 @@
 #include "libavcodec/cbs_h266.h"
 #include "libavcodec/decode.h"
 #include "libavcodec/h2645data.h"
+#include "libavutil/imgutils.h"
 #include "libavutil/mem.h"
 #include "libavutil/pixdesc.h"
 #include "libavutil/refstruct.h"
 #include "data.h"
 #include "ps.h"
 #include "dec.h"
+
+static enum AVPixelFormat chroma_idc_formats[][4] = {
+    {  AV_PIX_FMT_GRAY8,   AV_PIX_FMT_YUV420P,  AV_PIX_FMT_YUV422P,    AV_PIX_FMT_YUV444P },
+    { AV_PIX_FMT_GRAY10, AV_PIX_FMT_YUV420P10, AV_PIX_FMT_YUV422P10, AV_PIX_FMT_YUV444P10 },
+    { AV_PIX_FMT_GRAY12, AV_PIX_FMT_YUV420P12, AV_PIX_FMT_YUV422P12, AV_PIX_FMT_YUV444P12 },
+    { AV_PIX_FMT_GRAY14, AV_PIX_FMT_YUV420P14, AV_PIX_FMT_YUV422P14, AV_PIX_FMT_YUV444P14 },
+    { AV_PIX_FMT_GRAY16, AV_PIX_FMT_YUV420P16, AV_PIX_FMT_YUV422P16, AV_PIX_FMT_YUV444P16 },
+};
 
 static int sps_map_pixel_format(VVCSPS *sps, void *log_ctx)
 {
@@ -40,26 +49,19 @@ static int sps_map_pixel_format(VVCSPS *sps, void *log_ctx)
 
     switch (sps->bit_depth) {
     case 8:
-        if (r->sps_chroma_format_idc == 0) sps->pix_fmt = AV_PIX_FMT_GRAY8;
-        if (r->sps_chroma_format_idc == 1) sps->pix_fmt = AV_PIX_FMT_YUV420P;
-        if (r->sps_chroma_format_idc == 2) sps->pix_fmt = AV_PIX_FMT_YUV422P;
-        if (r->sps_chroma_format_idc == 3) sps->pix_fmt = AV_PIX_FMT_YUV444P;
-       break;
     case 10:
-        if (r->sps_chroma_format_idc == 0) sps->pix_fmt = AV_PIX_FMT_GRAY10;
-        if (r->sps_chroma_format_idc == 1) sps->pix_fmt = AV_PIX_FMT_YUV420P10;
-        if (r->sps_chroma_format_idc == 2) sps->pix_fmt = AV_PIX_FMT_YUV422P10;
-        if (r->sps_chroma_format_idc == 3) sps->pix_fmt = AV_PIX_FMT_YUV444P10;
-        break;
     case 12:
-        if (r->sps_chroma_format_idc == 0) sps->pix_fmt = AV_PIX_FMT_GRAY12;
-        if (r->sps_chroma_format_idc == 1) sps->pix_fmt = AV_PIX_FMT_YUV420P12;
-        if (r->sps_chroma_format_idc == 2) sps->pix_fmt = AV_PIX_FMT_YUV422P12;
-        if (r->sps_chroma_format_idc == 3) sps->pix_fmt = AV_PIX_FMT_YUV444P12;
+    case 14:
+    case 16:
+    {
+        enum AVPixelFormat *formats = chroma_idc_formats[sps->r->sps_bitdepth_minus8 >> 1];
+        sps->pix_fmt = formats[sps->r->sps_chroma_format_idc];
         break;
+    }
+
     default:
         av_log(log_ctx, AV_LOG_ERROR,
-               "The following bit-depths are currently specified: 8, 10, 12 bits, "
+               "The following bit-depths are currently specified: 8, 10, 12, 14, 16 bits, "
                "chroma_format_idc is %d, depth is %d\n",
                r->sps_chroma_format_idc, sps->bit_depth);
         return AVERROR_INVALIDDATA;
@@ -97,7 +99,7 @@ static int sps_chroma_qp_table(VVCSPS *sps)
 
     for (int i = 0; i < num_qp_tables; i++) {
         int num_points_in_qp_table;
-        int8_t qp_in[VVC_MAX_POINTS_IN_QP_TABLE], qp_out[VVC_MAX_POINTS_IN_QP_TABLE];
+        int8_t qp_in[VVC_MAX_POINTS_IN_QP_TABLE + 1], qp_out[VVC_MAX_POINTS_IN_QP_TABLE + 1];
         unsigned int delta_qp_in[VVC_MAX_POINTS_IN_QP_TABLE];
         int off = sps->qp_bd_offset;
 
@@ -286,15 +288,15 @@ static int decode_sps(VVCParamSets *ps, AVCodecContext *c, const H266RawSPS *rsp
     const VVCSPS *sps;
 
     if (is_clvss) {
-        ps->sps_id_used = 0;
-        s->seq_decode = (s->seq_decode + 1) & 0xff;
+        s->layer->sps_id_used = 0;
+        s->layer->seq_decode = (s->layer->seq_decode + 1) & 0xff;
     }
 
     if (old_sps) {
         if (old_sps->r == rsps || !memcmp(old_sps->r, rsps, sizeof(*old_sps->r))) {
-            ps->sps_id_used |= (1 << sps_id);
+            s->layer->sps_id_used |= (1 << sps_id);
             return 0;
-        } else if (ps->sps_id_used & (1 << sps_id))
+        } else if (s->layer->sps_id_used & (1 << sps_id))
             return AVERROR_INVALIDDATA;
     }
 
@@ -304,7 +306,7 @@ static int decode_sps(VVCParamSets *ps, AVCodecContext *c, const H266RawSPS *rsp
 
     av_refstruct_unref(&ps->sps_list[sps_id]);
     ps->sps_list[sps_id] = sps;
-    ps->sps_id_used |= (1 << sps_id);
+    s->layer->sps_id_used |= (1 << sps_id);
 
     return 0;
 }
@@ -758,9 +760,20 @@ static int decode_ps(VVCParamSets *ps, AVCodecContext *c, const SliceContext *sc
     if (!rsps)
         return AVERROR_INVALIDDATA;
 
+    ret = av_image_check_size2(rpps->pps_pic_width_in_luma_samples,
+                               rpps->pps_pic_height_in_luma_samples,
+                               c->max_pixels, AV_PIX_FMT_NONE, 0, c);
+    if (ret < 0)
+        return ret;
+
     ret = decode_sps(ps, c, rsps, is_clvss);
     if (ret < 0)
         return ret;
+
+    if (rsps->sps_ptl_dpb_hrd_params_present_flag) {
+        c->profile = rsps->profile_tier_level.general_profile_idc;
+        c->level   = rsps->profile_tier_level.general_level_idc;
+    }
 
     if (rsps->sps_log2_ctu_size_minus5 > 2) {
         // CTU > 128 are reserved in vvc spec v3
@@ -802,36 +815,11 @@ static void pred_weight_table(PredWeightTable *w, const H266RawPredWeightTable *
     WEIGHT_TABLE(1)
 }
 
-// 8.3.1 Decoding process for picture order count
-static int ph_compute_poc(const H266RawPictureHeader *ph, const H266RawSPS *sps, const int poc_tid0, const int is_clvss)
-{
-    const int max_poc_lsb       = 1 << (sps->sps_log2_max_pic_order_cnt_lsb_minus4 + 4);
-    const int prev_poc_lsb      = poc_tid0 % max_poc_lsb;
-    const int prev_poc_msb      = poc_tid0 - prev_poc_lsb;
-    const int poc_lsb           = ph->ph_pic_order_cnt_lsb;
-    int poc_msb;
-
-    if (ph->ph_poc_msb_cycle_present_flag) {
-        poc_msb = ph->ph_poc_msb_cycle_val * max_poc_lsb;
-    } else if (is_clvss) {
-        poc_msb = 0;
-    } else {
-        if (poc_lsb < prev_poc_lsb && prev_poc_lsb - poc_lsb >= max_poc_lsb / 2)
-            poc_msb = prev_poc_msb + max_poc_lsb;
-        else if (poc_lsb > prev_poc_lsb && poc_lsb - prev_poc_lsb > max_poc_lsb / 2)
-            poc_msb = prev_poc_msb - max_poc_lsb;
-        else
-            poc_msb = prev_poc_msb;
-    }
-
-    return poc_msb + poc_lsb;
-}
-
 static av_always_inline uint16_t lmcs_derive_lut_sample(uint16_t sample,
-    uint16_t *pivot1, uint16_t *pivot2, uint16_t *scale_coeff, const int idx, const int max)
+    uint32_t *pivot1, uint32_t *pivot2, uint16_t *scale_coeff, const int idx, const int max)
 {
     const int lut_sample =
-        pivot1[idx] + ((scale_coeff[idx] * (sample - pivot2[idx]) + (1<< 10)) >> 11);
+        pivot1[idx] + (((int64_t)scale_coeff[idx] * (sample - (int)pivot2[idx]) + (1<< 10)) >> 11);
     return av_clip(lut_sample, 0, max - 1);
 }
 
@@ -844,7 +832,7 @@ static int lmcs_derive_lut(VVCLMCS *lmcs, const H266RawAPS *rlmcs, const H266Raw
     const int shift     = av_log2(org_cw);
     const int off       = 1 << (shift - 1);
     int cw[LMCS_MAX_BIN_SIZE];
-    uint16_t input_pivot[LMCS_MAX_BIN_SIZE];
+    uint32_t input_pivot[LMCS_MAX_BIN_SIZE];
     uint16_t scale_coeff[LMCS_MAX_BIN_SIZE];
     uint16_t inv_scale_coeff[LMCS_MAX_BIN_SIZE];
     int i, delta_crs, sum_cw = 0;
@@ -889,7 +877,7 @@ static int lmcs_derive_lut(VVCLMCS *lmcs, const H266RawAPS *rlmcs, const H266Raw
     }
 
     //derive lmcs_fwd_lut
-    for (uint16_t sample = 0; sample < max; sample++) {
+    for (int sample = 0; sample < max; sample++) {
         const int idx_y = sample >> shift;
         const uint16_t fwd_sample = lmcs_derive_lut_sample(sample, lmcs->pivot,
             input_pivot, scale_coeff, idx_y, max);
@@ -902,7 +890,7 @@ static int lmcs_derive_lut(VVCLMCS *lmcs, const H266RawAPS *rlmcs, const H266Raw
 
     //derive lmcs_inv_lut
     i = lmcs->min_bin_idx;
-    for (uint16_t sample = 0; sample < max; sample++) {
+    for (int sample = 0; sample < max; sample++) {
         uint16_t inv_sample;
         while (i <= lmcs->max_bin_idx && sample >= lmcs->pivot[i + 1])
             i++;
@@ -967,12 +955,12 @@ static int ph_vb(VVCPH *ph, const H266RawSPS *sps, const H266RawPPS *pps)
     return 0;
 }
 
-static int ph_derive(VVCPH *ph, const H266RawSPS *sps, const H266RawPPS *pps, const int poc_tid0, const int is_clvss)
+static int ph_derive(VVCPH *ph, const H266RawSPS *sps, const H266RawPPS *pps, const int poc)
 {
     int ret;
     ph->max_num_subblock_merge_cand = ph_max_num_subblock_merge_cand(sps, ph->r);
 
-    ph->poc = ph_compute_poc(ph->r, sps, poc_tid0, is_clvss);
+    ph->poc = poc;
 
     if (pps->pps_wp_info_in_ph_flag)
         pred_weight_table(&ph->pwt, &ph->r->ph_pred_weight_table);
@@ -985,7 +973,7 @@ static int ph_derive(VVCPH *ph, const H266RawSPS *sps, const H266RawPPS *pps, co
 }
 
 static int decode_ph(VVCFrameParamSets *fps, const H266RawPictureHeader *rph, void *rph_ref,
-    const int poc_tid0, const int is_clvss)
+    const int poc)
 {
     int ret;
     VVCPH *ph = &fps->ph;
@@ -994,7 +982,7 @@ static int decode_ph(VVCFrameParamSets *fps, const H266RawPictureHeader *rph, vo
 
     ph->r = rph;
     av_refstruct_replace(&ph->rref, rph_ref);
-    ret = ph_derive(ph, sps, pps, poc_tid0, is_clvss);
+    ret = ph_derive(ph, sps, pps, poc);
     if (ret < 0)
         return ret;
 
@@ -1002,7 +990,7 @@ static int decode_ph(VVCFrameParamSets *fps, const H266RawPictureHeader *rph, vo
 }
 
 static int decode_frame_ps(VVCFrameParamSets *fps, const VVCParamSets *ps,
-    const SliceContext *sc, const int poc_tid0, const int is_clvss, const VVCContext *s)
+    const SliceContext *sc, const int poc)
 {
     const H266RawSlice *sl         = sc->ref;
     const H266RawPictureHeader *ph = sl->ph;
@@ -1018,7 +1006,7 @@ static int decode_frame_ps(VVCFrameParamSets *fps, const VVCParamSets *ps,
     av_refstruct_replace(&fps->sps, ps->sps_list[rpps->pps_seq_parameter_set_id]);
     av_refstruct_replace(&fps->pps, ps->pps_list[rpps->pps_pic_parameter_set_id]);
 
-    ret = decode_ph(fps, ph, sl->ph_ref, poc_tid0, is_clvss);
+    ret = decode_ph(fps, ph, sl->ph_ref, poc);
     if (ret < 0)
         return ret;
 
@@ -1037,15 +1025,8 @@ static int decode_frame_ps(VVCFrameParamSets *fps, const VVCParamSets *ps,
     return 0;
 }
 
-static void decode_recovery_flag(VVCContext *s)
-{
-    if (IS_IDR(s))
-        s->no_output_before_recovery_flag = 1;
-    else if (IS_CRA(s) || IS_GDR(s))
-        s->no_output_before_recovery_flag = s->last_eos;
-}
-
-static int decode_recovery_poc(VVCContext *s, const VVCFrameParamSets *fps)
+static int decode_recovery_poc(VVCContext *s, const VVCFrameParamSets *fps,
+                               int is_clvss)
 {
     const VVCPH *ph = &fps->ph;
 
@@ -1068,14 +1049,17 @@ static int decode_recovery_poc(VVCContext *s, const VVCFrameParamSets *fps)
                 return AVERROR_INVALIDDATA;
         }
 
-        if (s->no_output_before_recovery_flag)
-            s->gdr_recovery_point_poc = recovery_poc;
+        if (is_clvss) {
+            s->layer->no_output_before_recovery_flag = 1;
+            s->layer->gdr_recovery_point_poc = recovery_poc;
+        }
+    } else if (IS_IRAP(s)) {
+        s->layer->no_output_before_recovery_flag = is_clvss;
+        GDR_SET_RECOVERED(s);
     }
 
-    if (s->no_output_before_recovery_flag) {
-        if (!GDR_IS_RECOVERED(s) && s->gdr_recovery_point_poc <= ph->poc)
-            GDR_SET_RECOVERED(s);
-    }
+    if (!GDR_IS_RECOVERED(s) && s->layer->gdr_recovery_point_poc <= ph->poc)
+        GDR_SET_RECOVERED(s);
 
     return 0;
 }
@@ -1086,20 +1070,22 @@ int ff_vvc_decode_frame_ps(struct VVCFrameContext *fc, struct VVCContext *s)
     VVCFrameParamSets *fps                  = &fc->ps;
     VVCParamSets *ps                        = &s->ps;
     const SliceContext *sc                  = fc->slices[0];
-    int is_clvss;
-
-    decode_recovery_flag(s);
-    is_clvss = IS_CLVSS(s);
+    const H266RawSlice *slice               = sc->ref;
+    const int is_clvss                      = IS_CLVSS(s);
+    const int poc                           = slice->vps && slice->vps->vps_max_layers_minus1 ?
+                                              s->au.poc :
+                                              ff_vvc_compute_poc(slice->ph, slice->sps,
+                                                                 s->layer->poc_tid0, is_clvss);
 
     ret = decode_ps(ps, s->avctx, sc, is_clvss);
     if (ret < 0)
         return ret;
 
-    ret = decode_frame_ps(fps, ps, sc, s->poc_tid0, is_clvss, s);
+    ret = decode_frame_ps(fps, ps, sc, poc);
     if (ret < 0)
         return ret;
 
-    return decode_recovery_poc(s, fps);
+    return decode_recovery_poc(s, fps, is_clvss);
 }
 
 void ff_vvc_frame_ps_free(VVCFrameParamSets *fps)

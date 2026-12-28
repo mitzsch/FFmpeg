@@ -176,6 +176,7 @@ typedef struct RTCContext {
     char *dtls_fingerprint;
     /* remote DTLS cert fingerprint from SDP answer (sha-256). */
     char *remote_fingerprint;
+    char *remote_fingerprint_algo;
 
     /**
      * This represents the material used to build the SRTP master key. It is
@@ -194,7 +195,7 @@ typedef struct RTCContext {
     /* The UDP transport is used for delivering ICE, DTLS and SRTP packets. */
     URLContext *udp;
     /* The buffer for UDP transmission. */
-    char buf[RTC_MAX_UDP_BUFFER_SIZE];
+    uint8_t buf[RTC_MAX_UDP_BUFFER_SIZE];
 
     /* The timeout in milliseconds for ICE and DTLS handshake. */
     int handshake_timeout;

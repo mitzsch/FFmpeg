@@ -65,9 +65,6 @@ typedef struct VVCTask {
     int rx, ry, rs;
     VVCFrameContext *fc;
 
-    ProgressListener col_listener;
-    ProgressListener listener[2][VVC_MAX_REF_ENTRIES];
-
     // for parse task only
     SliceContext *sc;
     EntryPoint *ep;
@@ -77,6 +74,11 @@ typedef struct VVCTask {
     atomic_uchar score[VVC_TASK_STAGE_LAST];
     atomic_uchar target_inter_score;
 } VVCTask;
+
+typedef struct VVCTaskListeners {
+    ProgressListener col;
+    ProgressListener inter[2][VVC_MAX_REF_ENTRIES];
+} VVCTaskListeners;
 
 typedef struct VVCRowThread {
     atomic_int col_progress[VVC_PROGRESS_LAST];
@@ -88,6 +90,7 @@ typedef struct VVCFrameThread {
 
     VVCRowThread *rows;
     VVCTask *tasks;
+    VVCTaskListeners *listeners;
 
     int ctu_size;
     int ctu_width;
@@ -233,11 +236,10 @@ static void frame_thread_add_score(VVCContext *s, VVCFrameThread *ft,
 
 static void sheduled_done(VVCFrameThread *ft, atomic_int *scheduled)
 {
-    if (atomic_fetch_sub(scheduled, 1) == 1) {
-        ff_mutex_lock(&ft->lock);
+    ff_mutex_lock(&ft->lock);
+    if (atomic_fetch_sub(scheduled, 1) == 1)
         ff_cond_signal(&ft->cond);
-        ff_mutex_unlock(&ft->lock);
-    }
+    ff_mutex_unlock(&ft->lock);
 }
 
 static void progress_done(VVCProgressListener *_l, const int type)
@@ -325,11 +327,8 @@ static void schedule_inter(VVCContext *s, VVCFrameContext *fc, const SliceContex
                 int y = ctu->max_y[lx][i];
                 VVCRefPic *refp = sc->rpl[lx].refs + i;
                 VVCFrame *ref   = refp->ref;
-                if (ref && y >= 0) {
-                    if (refp->is_scaled)
-                        y = y * refp->scale[1] >> 14;
-                    add_progress_listener(ref, &t->listener[lx][i], t, s, VVC_PROGRESS_PIXEL, y + LUMA_EXTRA_AFTER);
-                }
+                if (ref && y >= 0)
+                    add_progress_listener(ref, &fc->ft->listeners[rs].inter[lx][i], t, s, VVC_PROGRESS_PIXEL, y + LUMA_EXTRA_AFTER);
             }
         }
     }
@@ -410,7 +409,7 @@ static void check_colocation(VVCContext *s, VVCTask *t)
         if (col && first_col) {
             //we depend on bottom and right boundary, do not - 1 for y
             const int y = (t->ry << fc->ps.sps->ctb_log2_size_y);
-            add_progress_listener(col, &t->col_listener, t, s, VVC_PROGRESS_MV, y);
+            add_progress_listener(col, &fc->ft->listeners[t->rs].col, t, s, VVC_PROGRESS_MV, y);
             return;
         }
     }
@@ -564,7 +563,7 @@ static int run_deblock_h(VVCContext *s, VVCLocalContext *lc, VVCTask *t)
         ff_vvc_decode_neighbour(lc, x0, y0, t->rx, t->ry, t->rs);
         ff_vvc_deblock_horizontal(lc, x0, y0, t->rs);
     }
-    if (fc->ps.sps->r->sps_sao_enabled_flag)
+    if (fc->sao_mask)
         ff_vvc_sao_copy_ctb_to_hv(lc, t->rx, t->ry, t->ry == ft->ctu_height - 1);
 
     return 0;
@@ -578,12 +577,12 @@ static int run_sao(VVCContext *s, VVCLocalContext *lc, VVCTask *t)
     const int x0        = t->rx * ctb_size;
     const int y0        = t->ry * ctb_size;
 
-    if (fc->ps.sps->r->sps_sao_enabled_flag) {
+    if (fc->sao_mask) {
         ff_vvc_decode_neighbour(lc, x0, y0, t->rx, t->ry, t->rs);
         ff_vvc_sao_filter(lc, x0, y0);
     }
 
-    if (fc->ps.sps->r->sps_alf_enabled_flag)
+    if (fc->alf_mask)
         ff_vvc_alf_copy_ctu_to_hv(lc, x0, y0);
 
     return 0;
@@ -597,7 +596,7 @@ static int run_alf(VVCContext *s, VVCLocalContext *lc, VVCTask *t)
     const int x0        = t->rx * ctu_size;
     const int y0        = t->ry * ctu_size;
 
-    if (fc->ps.sps->r->sps_alf_enabled_flag) {
+    if (fc->alf_mask) {
         ff_vvc_decode_neighbour(lc, x0, y0, t->rx, t->ry, t->rs);
         ff_vvc_alf_filter(lc, x0, y0);
     }
@@ -707,6 +706,7 @@ void ff_vvc_frame_thread_free(VVCFrameContext *fc)
     ff_cond_destroy(&ft->cond);
     av_freep(&ft->rows);
     av_freep(&ft->tasks);
+    av_freep(&ft->listeners);
     av_freep(&fc->ft);
 }
 
@@ -765,6 +765,10 @@ int ff_vvc_frame_thread_init(VVCFrameContext *fc)
         if (!ft->tasks)
             goto fail;
 
+        ft->listeners = av_malloc_array(ft->ctu_count, sizeof(*ft->listeners));
+        if (!ft->listeners)
+            goto fail;
+
         if ((ret = ff_cond_init(&ft->cond, NULL)))
             goto fail;
 
@@ -795,6 +799,7 @@ fail:
     if (ft) {
         av_freep(&ft->rows);
         av_freep(&ft->tasks);
+        av_freep(&ft->listeners);
         av_freep(&ft);
     }
 

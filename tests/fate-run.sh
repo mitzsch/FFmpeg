@@ -23,6 +23,7 @@ cmp_target=${13:-0}
 size_tolerance=${14:-0}
 cmp_unit=${15:-2}
 gen=${16:-no}
+test "$cmp" != null || gen=no # A test without a reference file has nothing to generate
 hwaccel=${17:-none}
 report_type=${18:-standard}
 keep=${19:-0}
@@ -44,15 +45,12 @@ esac
 
 
 target_path(){
-    case ${1} in
-    [a-zA-Z]:/*)
-        echo ${1}
-        ;;
-    /*)
-        echo ${1}
+    case $1 in
+    [a-zA-Z]:/*|/*)
+        printf '%s\n' "$1"
         ;;
     *)
-        echo ${target_path}/${1}
+        printf '%s\n' "$target_path/$1"
         ;;
     esac
 }
@@ -105,13 +103,7 @@ runecho(){
 }
 
 run_with_temp(){
-    create_tmp=$1
-    process_tmp=$2
-    filext=$3
-    tmpfile=${outdir}/$test.$filext
-    cleanfiles="$cleanfiles $tmpfile"
-    run $create_tmp $tmpfile || return 1
-    run $process_tmp $tmpfile
+    run_with_patched_temp "$1" "$2" "$3"
 }
 
 # Overwrite bytes at a specific offset in a binary file.
@@ -133,14 +125,18 @@ run_with_patched_temp(){
     process_tmp=$2
     filext=$3
     tmpfile=${outdir}/$test.$filext
+    target_tmpfile=$(target_path "$tmpfile")
     cleanfiles="$cleanfiles $tmpfile"
     shift 3
-    run $create_tmp $tmpfile || return 1
+    run $create_tmp "$target_tmpfile" || return 1
     while [ $# -ge 2 ]; do
-        patch_bytes "$tmpfile" "$1" "$2"
+        patch_bytes "$tmpfile" "$1" "$2" || {
+            echo "Failed to patch $tmpfile at offset $1" >&2
+            return 1
+        }
         shift 2
     done
-    run $process_tmp $tmpfile
+    run $process_tmp "$target_tmpfile"
 }
 
 probefmt(){
@@ -201,6 +197,57 @@ ffmpeg(){
     run ffmpeg${PROGSUF}${EXECSUF} ${ffmpeg_args}
 }
 
+# Read the two UInt32 values after the generated header's 0x320D local tag
+# and array header (16 bytes, two elements of four bytes each).
+mxf_video_line_map(){
+    od -An -v -tu1 -N 65536 "$1" | awk '
+        BEGIN { header_size = split("50 13 0 16 0 0 0 2 0 0 0 4", header) }
+        {
+            for (i = 1; bytes < 8 && i <= NF; i++) {
+                if (matched < header_size) {
+                    matched = $i == header[matched + 1] ? matched + 1 : ($i == header[1])
+                } else {
+                    bytes++
+                    field = int((bytes - 1) / 4)
+                    line[field] = 256 * line[field] + $i
+                }
+            }
+        }
+        END {
+            if (bytes != 8)
+                exit 1
+            printf "video_line_map: (%d, %d)\n", line[0], line[1]
+        }
+    '
+}
+
+mxf_field_order(){
+    probe_entries=$1
+    shift
+    mxf_file="$outdir/$test.mxf"
+    probe_file="$outdir/$test.probe"
+    cleanfiles="$cleanfiles $mxf_file $probe_file"
+    ffmpeg -v error -y "$@" -f mxf "$(target_path "$mxf_file")" || return 1
+    mxf_video_line_map "$mxf_file" || return 1
+    run ffprobe${PROGSUF}${EXECSUF} -bitexact -v debug -show_entries "$probe_entries" \
+        -print_format default=nw=1 "$(target_path "$mxf_file")" > "$probe_file" 2>&1 ||
+        { cat "$probe_file" >&2; return 1; }
+    if [ -n "${mxf_expected_layout-}" ]; then
+        awk -v expected="$mxf_expected_layout" '
+            /] FrameLayout:/ { actual = $NF }
+            END {
+                if (actual == expected)
+                    exit 0
+                printf "Expected FrameLayout %s, got %s\n", expected, (actual == "" ? "missing" : actual)
+                exit 1
+            }
+        ' "$probe_file" || return 1
+    fi
+    awk '/] FieldDominance:/ { sub(/^.*] /, ""); print; exit }' "$probe_file"
+    sed -n -e '/^height=/p' -e '/^field_order=/p' -e '/^display_aspect_ratio=/p' \
+        -e '/^interlaced_frame=/p' -e '/^top_field_first=/p' "$probe_file"
+}
+
 ffprobe_demux(){
     filename=$1
     shift
@@ -239,6 +286,24 @@ md5(){
 
 pcm(){
     ffmpeg -auto_conversion_filters "$@" -vn -f s16le -
+}
+
+qdmc_flush(){
+    clip="$outdir/$test.mov"
+    fresh="$outdir/$test.pcm"
+    expected="$outdir/$test-expected.pcm"
+    looped="$outdir/$test-looped.pcm"
+    test "$keep" -ge 1 || cleanfiles="$cleanfiles $clip $fresh $expected $looped"
+
+    # Loop a four-packet excerpt to exercise two decoder flushes.
+    ffmpeg -i "$1" -map 0:a:0 -c:a copy -frames:a 4 -movie_timescale 44100 \
+        -y "$(target_path "$clip")" || return
+    pcm -i "$(target_path "$clip")" > "$fresh" || return
+    # Four packets of 8192 stereo S16 samples.
+    test "$(wc -c < "$fresh")" -eq 131072 || return 1
+    cat "$fresh" "$fresh" "$fresh" > "$expected" || return
+    pcm -stream_loop 2 -i "$(target_path "$clip")" > "$looped" || return
+    cmp "$expected" "$looped"
 }
 
 fmtstdout(){
@@ -335,6 +400,115 @@ transcode(){
         -f $final_encode_muxer - || return
     test -z "$ffprobe_opts" || \
         run ffprobe${PROGSUF}${EXECSUF} -bitexact -threads $threads $ffprobe_opts $tencfile || return
+}
+
+# The MD5 of the Frames and their dimensions, without the other header lines
+# of framemd5. Every Frame is hashed (-fps_mode passthrough: no Frame dropped
+# or duplicated on its timestamp), ffmpeg exits with an error on a corrupt
+# Frame (-xerror), and its status is checked before the filtering: the status
+# of a pipe is the one of its last command on the shells without pipefail. No
+# Frame is a failure too, reported on stderr as the caller captures stdout.
+frames_md5(){
+    md5=$(framemd5 -xerror "$@" -fps_mode passthrough) || return
+    frames=$(printf '%s\n' "$md5" | grep '^[0-9]') || { echo "no Frame" >&2; return 1; }
+    printf '%s\n' "$md5" | grep '^#dimensions '
+    printf '%s\n' "$frames"
+}
+
+# Lossless round trips, checked by comparing the MD5 of the decoded Frames
+# with the ones of the source Frames; the test fails when they differ, and
+# needs no reference file (CMP = null). Without a hwaccel: software encoder,
+# software decoder. With a hwaccel: software encoder then hwaccel decoder,
+# then the hardware encoder (hw_enc_opt, when given) then software decoder.
+# The source and the software decoder take the output options dec_out (e.g.
+# a pixel format); the hwaccel decoder takes input options in hw_dec_in (e.g.
+# a hw output format, so that a fallback to the software decoder fails) and
+# output options in hw_dec_out (e.g. the download filters). On failure, the
+# MD5 of the source and of the decoding which differs are printed. A test
+# without any encoder to run fails.
+enc_dec_lossless(){
+    src_fmt=$1
+    srcfile=$2
+    enc_opt=$3
+    dec_out=$4
+    hw_enc_opt=$5
+    hw_dec_in=$6
+    hw_dec_out=$7
+    encfile="${outdir}/${test}.nut"
+    test $keep -ge 1 || cleanfiles="$cleanfiles $encfile"
+    if [ "$src_fmt" = "lavfi" ]; then
+        tsrcfile="$srcfile"
+    else
+        tsrcfile=$(target_path $srcfile)
+    fi
+    tencfile=$(target_path $encfile)
+    if [ -z "$enc_opt" ] && { [ "$hwaccel" = none ] || [ -z "$hw_enc_opt" ]; }; then
+        echo "no encoder to run"
+        return 1
+    fi
+    hw=$hwaccel
+    hwaccel=none
+    src_md5=$(frames_md5 -f $src_fmt -i $tsrcfile $dec_out) || return
+    echo "source:"
+    echo "$src_md5"
+    if [ -n "$enc_opt" ]; then
+        ffmpeg -f $src_fmt -i $tsrcfile $enc_opt -bitexact -f nut -y $tencfile || return
+        if [ "$hw" = none ]; then
+            dec_md5=$(frames_md5 -i $tencfile $dec_out) || return
+            what="software decoding"
+        else
+            hwaccel=$hw
+            dec_md5=$(frames_md5 $hw_dec_in -i $tencfile $hw_dec_out) || return
+            hwaccel=none
+            what="$hw decoding of the software encoding"
+        fi
+        if [ "$dec_md5" != "$src_md5" ]; then
+            echo "$what:"
+            echo "$dec_md5"
+            hwaccel=$hw
+            return 1
+        fi
+    fi
+    if [ "$hw" != none ] && [ -n "$hw_enc_opt" ]; then
+        ffmpeg -f $src_fmt -i $tsrcfile $hw_enc_opt -bitexact -f nut -y $tencfile || return
+        dec_md5=$(frames_md5 -i $tencfile $dec_out) || return
+        if [ "$dec_md5" != "$src_md5" ]; then
+            echo "software decoding of the hardware encoding:"
+            echo "$dec_md5"
+            hwaccel=$hw
+            return 1
+        fi
+    fi
+    hwaccel=$hw
+}
+
+dv_720p_sparse_audio(){
+    full="${outdir}/${test}-full.dv"
+    sparse="${outdir}/${test}-sparse.dv"
+    joined="${outdir}/${test}-joined.dv"
+    remuxed="${outdir}/${test}-remuxed.dv"
+    graph='testsrc2=s=960x720:r=24,format=yuv422p'
+    test "$keep" -ge 1 || cleanfiles="$cleanfiles $full $sparse $joined $remuxed"
+    for i in 1 2 3 4; do
+        graph="$graph;sine=r=48000:f=$((997*i)),aresample=ochl=stereo"
+    done
+    ffmpeg -filter_complex "$graph" -frames:v 2 -c:v dvvideo -threads:v 1 \
+           -dct int -enc_time_base:v 1/50 -c:a pcm_s16le $FLAGS -f dv -y "$(target_path "$full")" || return
+    ffmpeg -i "$(target_path "$full")" -map 0:v -map 0:a:0 -map 0:a:1 -c copy \
+           $FLAGS -f dv -y "$(target_path "$sparse")" || return
+    cat "$full" "$sparse" > "$joined" || return
+    # In a second sparse pair, mark the first picture's two stereo pairs
+    # invalid without changing AF SIZE. The second picture is still empty.
+    seq=0
+    while test "$seq" -lt 24; do
+        aaux_mode=$((seq * 12000 + 6 * 80 + 5 + (1 - seq % 2) * 3 * 16 * 80))
+        patch_bytes "$sparse" "$aaux_mode" '\0037' || return
+        seq=$((seq + 1))
+    done
+    cat "$sparse" "$full" >> "$joined" || return
+    ffmpeg -i "$(target_path "$joined")" -map 0 -c copy $FLAGS -f dv \
+           -y "$(target_path "$remuxed")" || return
+    framecrc -i "$(target_path "$remuxed")" -map 0 -c copy
 }
 
 stream_demux(){
@@ -748,6 +922,60 @@ seek_concat(){
 
     awk "{gsub(/%SRCFILE%/, \"$sample\"); print}" $template > $concatfile
     run libavformat/tests/seek${EXECSUF} $(target_path $concatfile) -safe 0 "$@"
+}
+
+seek_output(){
+    format=$1
+    output_args=$2
+    shift 2
+
+    file="${outdir}/${test}.${format}"
+    cleanfiles="$cleanfiles $file"
+
+    ffmpeg $output_args -fflags +bitexact -f $format -y $(target_path $file) || return
+    run libavformat/tests/seek${EXECSUF} $(target_path $file) "$@"
+}
+
+# Seek in the first $1 bytes of the output.
+seek_cut_output(){
+    size=$1
+    format=$2
+    output_args=$3
+    shift 3
+
+    file="${outdir}/${test}.${format}"
+    cleanfiles="$cleanfiles $file ${file}.cut"
+
+    ffmpeg $output_args -fflags +bitexact -f $format -y $(target_path $file) || return
+    dd if=$file of=${file}.cut bs=$size count=1 2>/dev/null
+    run libavformat/tests/seek${EXECSUF} $(target_path ${file}.cut) "$@"
+}
+
+seek_chained_output(){
+    output_args=$1
+    shift
+
+    file="${outdir}/${test}.ogg"
+    cleanfiles="$cleanfiles $file ${file}.1 ${file}.2"
+
+    ffmpeg $output_args -fflags +bitexact -serial_offset 1 -f ogg -y $(target_path ${file}.1) || return
+    ffmpeg $output_args -fflags +bitexact -serial_offset 2 -f ogg -y $(target_path ${file}.2) || return
+    cat ${file}.1 ${file}.2 > $file
+    run libavformat/tests/seek${EXECSUF} $(target_path $file) "$@"
+}
+
+seek_concat_output(){
+    output_args=$1
+    shift
+
+    file="${outdir}/${test}.ogg"
+    concatfile="${outdir}/${test}.ffconcat"
+    cleanfiles="$cleanfiles $file $concatfile"
+
+    ffmpeg $output_args -fflags +bitexact -f ogg -y $(target_path $file) || return
+    printf "ffconcat version 1.0\nfile %s\nduration 5\nfile %s\nduration 5\n" \
+        "${test}.ogg" "${test}.ogg" > $concatfile
+    run libavformat/tests/seek${EXECSUF} $(target_path $concatfile) "$@"
 }
 
 seek_staggered(){

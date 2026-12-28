@@ -257,6 +257,15 @@ static int pix_fmt_to_mfx_fourcc(int format)
     return MFX_FOURCC_NV12;
 }
 
+static int planes_fit_one_pitch(const AVFrame *frame)
+{
+    int chroma_linesize = frame->linesize[0] >> (frame->format == AV_PIX_FMT_YUV420P);
+
+    return frame->linesize[0] >= 0 &&
+           (!frame->linesize[1] || frame->linesize[1] == chroma_linesize) &&
+           (!frame->linesize[2] || frame->linesize[2] == chroma_linesize);
+}
+
 static int map_frame_to_surface(AVFrame *frame, mfxFrameSurface1 *surface)
 {
     switch (frame->format) {
@@ -428,7 +437,7 @@ static QSVFrame *submit_frame(QSVVPPContext *s, AVFilterLink *inlink, AVFrame *p
         qsv_frame->surface = *(mfxFrameSurface1 *)qsv_frame->frame->data[3];
     } else {
         /* make a copy if the input is not padded as libmfx requires */
-        if (picref->height & 31 || picref->linesize[0] & 31) {
+        if (picref->height & 31 || picref->linesize[0] & 31 || !planes_fit_one_pitch(picref)) {
             qsv_frame->frame = ff_get_video_buffer(inlink,
                                                    FFALIGN(inlink->w, 32),
                                                    FFALIGN(inlink->h, 32));
@@ -438,7 +447,8 @@ static QSVFrame *submit_frame(QSVVPPContext *s, AVFilterLink *inlink, AVFrame *p
             qsv_frame->frame->width   = picref->width;
             qsv_frame->frame->height  = picref->height;
 
-            if (av_frame_copy(qsv_frame->frame, picref) < 0) {
+            if (av_frame_copy(qsv_frame->frame, picref) < 0 ||
+                av_frame_copy_props(qsv_frame->frame, picref) < 0) {
                 av_frame_free(&qsv_frame->frame);
                 return NULL;
             }
@@ -505,6 +515,12 @@ static QSVFrame *query_frame(QSVVPPContext *s, AVFilterLink *outlink, const AVFr
         out_frame->frame = ff_get_video_buffer(outlink,
                                                FFALIGN(outlink->w, 128),
                                                FFALIGN(outlink->h, 64));
+        if (out_frame->frame && !planes_fit_one_pitch(out_frame->frame)) {
+            av_frame_free(&out_frame->frame);
+            out_frame->frame = ff_default_get_video_buffer(outlink,
+                                                           FFALIGN(outlink->w, 128),
+                                                           FFALIGN(outlink->h, 64));
+        }
         if (!out_frame->frame)
             return NULL;
 
@@ -956,6 +972,20 @@ int ff_qsvvpp_close(AVFilterContext *avctx)
     return 0;
 }
 
+static int output_frame(QSVVPPContext *s, AVFilterLink *outlink, QSVFrame *out_frame)
+{
+    int ret;
+
+    ret = s->filter_frame(outlink, out_frame->frame);
+    if (ret >= 0)
+        s->got_frame = 1;
+
+    out_frame->queued--;
+    out_frame->frame = NULL;
+
+    return ret;
+}
+
 int ff_qsvvpp_filter_frame(QSVVPPContext *s, AVFilterLink *inlink, AVFrame *picref, AVFrame *propref)
 {
     AVFilterContext  *ctx     = inlink->dst;
@@ -969,14 +999,9 @@ int ff_qsvvpp_filter_frame(QSVVPPContext *s, AVFilterLink *inlink, AVFrame *picr
         if (MFXVideoCORE_SyncOperation(s->session, aframe.sync, 1000) < 0)
             av_log(ctx, AV_LOG_WARNING, "Sync failed.\n");
 
-        filter_ret = s->filter_frame(outlink, aframe.frame->frame);
-        if (filter_ret < 0) {
-            av_frame_free(&aframe.frame->frame);
+        filter_ret = output_frame(s, outlink, aframe.frame);
+        if (filter_ret < 0)
             return filter_ret;
-        }
-        aframe.frame->queued--;
-        s->got_frame = 1;
-        aframe.frame->frame = NULL;
     };
 
     if (!picref)
@@ -1033,15 +1058,9 @@ int ff_qsvvpp_filter_frame(QSVVPPContext *s, AVFilterLink *inlink, AVFrame *picr
                 break;
             }
 
-            filter_ret = s->filter_frame(outlink, aframe.frame->frame);
-            if (filter_ret < 0) {
-                av_frame_free(&aframe.frame->frame);
+            filter_ret = output_frame(s, outlink, aframe.frame);
+            if (filter_ret < 0)
                 return filter_ret;
-            }
-
-            aframe.frame->queued--;
-            s->got_frame = 1;
-            aframe.frame->frame = NULL;
         }
     } while(ret == MFX_ERR_MORE_SURFACE);
 

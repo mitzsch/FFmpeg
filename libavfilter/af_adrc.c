@@ -328,7 +328,8 @@ static int drc_channel(AVFilterContext *ctx, AVFrame *in, AVFrame *out, int ch)
     float *in_buffer = (float *)s->in_buffer->extended_data[ch];
     float *dst = (float *)out->extended_data[ch];
 
-    memcpy(in_buffer, src, sizeof(*in_buffer) * s->overlap);
+    memcpy(in_buffer, src, sizeof(*in_buffer) * in->nb_samples);
+    memset(in_buffer + in->nb_samples, 0, sizeof(*in_buffer) * (s->overlap - in->nb_samples));
 
     feed(ctx, ch, in_buffer, dst,
          (float *)(s->in_frame->extended_data[ch]),
@@ -402,8 +403,11 @@ static int activate(AVFilterContext *ctx)
     ret = av_channel_layout_copy(&s->ch_layout, &inlink->ch_layout);
     if (ret < 0)
         return ret;
-    if (strcmp(s->channels_to_filter, "all"))
-        av_channel_layout_from_string(&s->ch_layout, s->channels_to_filter);
+    if (strcmp(s->channels_to_filter, "all")) {
+        ret = av_channel_layout_from_string(&s->ch_layout, s->channels_to_filter);
+        if (ret < 0)
+            return ret;
+    }
 
     FF_FILTER_FORWARD_STATUS_BACK(outlink, inlink);
 
@@ -466,9 +470,19 @@ static int process_command(AVFilterContext *ctx, const char *cmd, const char *ar
                            char *res, int res_len, int flags)
 {
     AudioDRCContext *s = ctx->priv;
-    char *old_expr_str = av_strdup(s->expr_str);
+    char *old_expr_str;
     int ret;
 
+    if (!strcmp(cmd, "channels") && strcmp(args, "all")) {
+        AVChannelLayout layout = { 0 };
+
+        ret = av_channel_layout_from_string(&layout, args);
+        if (ret < 0)
+            return ret;
+        av_channel_layout_uninit(&layout);
+    }
+
+    old_expr_str = av_strdup(s->expr_str);
     ret = ff_filter_process_command(ctx, cmd, args, res, res_len, flags);
     if (ret >= 0 && strcmp(old_expr_str, s->expr_str)) {
         ret = av_expr_parse(&s->expr, s->expr_str, var_names, NULL, NULL,

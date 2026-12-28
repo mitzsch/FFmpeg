@@ -25,6 +25,7 @@
 #include "hwcontext_amf.h"
 #include "hwcontext_internal.h"
 #include "hwcontext_amf_internal.h"
+#include "internal.h"
 
 #include "libavutil/thread.h"
 #include "libavutil/avassert.h"
@@ -33,6 +34,7 @@
 #include <AMF/core/Trace.h>
 
 #if CONFIG_VULKAN
+#include <AMF/core/VulkanAMF.h>
 #include "hwcontext_vulkan.h"
 #endif
 #if CONFIG_D3D11VA
@@ -52,6 +54,14 @@
 #endif
 #define FFMPEG_AMF_WRITER_ID L"ffmpeg_amf"
 
+typedef struct AMFDevicePriv {
+    AVAMFDeviceContext p;
+    int                own_context;
+#if CONFIG_VULKAN
+    AMFVulkanDevice    vk_dev;
+#endif
+} AMFDevicePriv;
+
 static void amf_lock_default(void *opaque)
 {
     ff_mutex_lock((AVMutex*)opaque);
@@ -62,42 +72,33 @@ static void amf_unlock_default(void *opaque)
     ff_mutex_unlock((AVMutex*)opaque);
 }
 
-typedef struct AmfTraceWriter {
-    AMFTraceWriterVtbl *vtblp;
-    void               *avctx;
-    AMFTraceWriterVtbl  vtbl;
-} AmfTraceWriter;
+static const AVClass amf_trace_class = {
+    .class_name = "AMF",
+    .item_name  = av_default_item_name,
+    .category   = AV_CLASS_CATEGORY_HWDEVICE,
+    .version    = LIBAVUTIL_VERSION_INT,
+};
+
+static const AVClass *amf_trace_log_ctx = &amf_trace_class;
 
 static void AMF_CDECL_CALL AMFTraceWriter_Write(AMFTraceWriter *pThis,
     const wchar_t *scope, const wchar_t *message)
 {
-    AmfTraceWriter *tracer = (AmfTraceWriter*)pThis;
-    av_log(tracer->avctx, AV_LOG_DEBUG, "%ls: %ls", scope, message); // \n is provided from AMF
+    av_log(&amf_trace_log_ctx, AV_LOG_DEBUG, "%ls: %ls", scope, message); // \n is provided from AMF
 }
 
 static void AMF_CDECL_CALL AMFTraceWriter_Flush(AMFTraceWriter *pThis)
 {
 }
 
-static AmfTraceWriter * amf_writer_alloc(void  *avctx)
-{
-    AmfTraceWriter * writer = av_mallocz(sizeof(AmfTraceWriter));
-    if (!writer)
-        return NULL;
+static const AMFTraceWriterVtbl amf_trace_writer_vtbl = {
+    .Write = AMFTraceWriter_Write,
+    .Flush = AMFTraceWriter_Flush,
+};
 
-    writer->vtblp = &writer->vtbl;
-    writer->vtblp->Write = AMFTraceWriter_Write;
-    writer->vtblp->Flush = AMFTraceWriter_Flush;
-    writer->avctx = avctx;
-
-    return writer;
-}
-
-static void amf_writer_free(void  *opaque)
-{
-    AmfTraceWriter *writer = (AmfTraceWriter *)opaque;
-    av_freep(&writer);
-}
+static AMFTraceWriter amf_trace_writer = { &amf_trace_writer_vtbl };
+static AVMutex        amf_trace_lock   = AV_MUTEX_INITIALIZER;
+static int            amf_trace_users;
 
 /**
  * We still need AVHWFramesContext to utilize our hardware memory
@@ -437,14 +438,6 @@ static int amf_transfer_get_formats(AVHWFramesContext *ctx,
     return 0;
 }
 
-static void amf_free_amfsurface(void *opaque, uint8_t *data)
-{
-    if(!!data){
-        AMFSurface *surface = (AMFSurface*)(data);
-        surface->pVtbl->Release(surface);
-    }
-}
-
 static int amf_transfer_data_to(AVHWFramesContext *ctx, AVFrame *dst,
                                  const AVFrame *src)
 {
@@ -462,17 +455,21 @@ static int amf_transfer_data_to(AVHWFramesContext *ctx, AVFrame *dst,
         return AVERROR(EINVAL);
 
     if (!surface) {
+        AVBufferRef *buf;
         AVHWDeviceContext   *hwdev_ctx = ctx->device_ctx;
         AVAMFDeviceContext  *amf_device_ctx = (AVAMFDeviceContext *)hwdev_ctx->hwctx;
         AMF_SURFACE_FORMAT  format = av_av_to_amf_format(ctx->sw_format);
         res = amf_device_ctx->context->pVtbl->AllocSurface(amf_device_ctx->context, AMF_MEMORY_HOST, format, dst->width, dst->height, &surface);
         AMF_RETURN_IF_FALSE(ctx, res == AMF_OK, AVERROR(ENOMEM), "AllocSurface() failed  with error %d\n", res);
+        buf = ff_amf_surface_buffer_create(ctx->device_ref, surface,
+                                           AV_BUFFER_FLAG_READONLY);
+        if (!buf) {
+            surface->pVtbl->Release(surface);
+            av_log(ctx, AV_LOG_ERROR, "Failed to wrap AMF surface in an AVBuffer.\n");
+            return AVERROR(ENOMEM);
+        }
+        dst->buf[1] = buf;
         dst->data[0] = (uint8_t *)surface;
-        dst->buf[1] = av_buffer_create((uint8_t *)surface, sizeof(surface),
-                                            amf_free_amfsurface,
-                                            NULL,
-                                            AV_BUFFER_FLAG_READONLY);
-    AMF_RETURN_IF_FALSE(ctx, !!dst->buf[1], AVERROR(ENOMEM), "av_buffer_create for amf surface failed.");
     }
 
     planes = (int)surface->pVtbl->GetPlanesCount(surface);
@@ -494,6 +491,9 @@ static int amf_transfer_data_from(AVHWFramesContext *ctx, AVFrame *dst,
                                     const AVFrame *src)
 {
     AMFSurface* surface = (AMFSurface*)src->data[0];
+    AVAMFDeviceContext *amf_ctx = ctx->device_ctx->hwctx;
+    const AMFGuid guid = IID_AMFSurface();
+    AMFData  *data;
     AMFPlane *plane;
     uint8_t  *src_data[4];
     int       src_linesize[4];
@@ -506,8 +506,17 @@ static int amf_transfer_data_from(AVHWFramesContext *ctx, AVFrame *dst,
     if (src->hw_frames_ctx->data != (uint8_t *)ctx || dst->format != ctx->sw_format)
         return AVERROR(EINVAL);
 
-    ret = surface->pVtbl->Convert(surface, AMF_MEMORY_HOST);
-    AMF_RETURN_IF_FALSE(ctx, ret == AMF_OK, AVERROR_UNKNOWN, "Convert(amf::AMF_MEMORY_HOST) failed with error %d\n", AVERROR_UNKNOWN);
+    if (surface->pVtbl->GetMemoryType(surface) == AMF_MEMORY_HOST) {
+        surface->pVtbl->Acquire(surface);
+    } else {
+        amf_ctx->lock(amf_ctx->lock_ctx);
+        ret = surface->pVtbl->Duplicate(surface, AMF_MEMORY_HOST, &data);
+        amf_ctx->unlock(amf_ctx->lock_ctx);
+        AMF_RETURN_IF_FALSE(ctx, ret == AMF_OK, AVERROR_UNKNOWN, "Duplicate(AMF_MEMORY_HOST) failed with error %d\n", ret);
+        ret = data->pVtbl->QueryInterface(data, &guid, (void**)&surface);
+        data->pVtbl->Release(data);
+        AMF_RETURN_IF_FALSE(ctx, ret == AMF_OK, AVERROR_UNKNOWN, "QueryInterface(AMFSurface) failed with error %d\n", ret);
+    }
 
     planes = (int)surface->pVtbl->GetPlanesCount(surface);
     av_assert0(planes < FF_ARRAY_ELEMS(src_data));
@@ -520,6 +529,7 @@ static int amf_transfer_data_from(AVHWFramesContext *ctx, AVFrame *dst,
     av_image_copy2(dst->data, dst->linesize,
                    src_data, src_linesize, dst->format,
                    w, h);
+    surface->pVtbl->Release(surface);
     return 0;
 }
 
@@ -527,32 +537,38 @@ static int amf_transfer_data_from(AVHWFramesContext *ctx, AVFrame *dst,
 
 static void amf_device_uninit(AVHWDeviceContext *device_ctx)
 {
-    AVAMFDeviceContext *amf_ctx = device_ctx->hwctx;
+    AMFDevicePriv      *priv = device_ctx->hwctx;
+    AVAMFDeviceContext *amf_ctx = &priv->p;
     AMF_RESULT          res = AMF_NOT_INITIALIZED;
     AMFTrace           *trace;
 
     if (amf_ctx->context) {
-        amf_ctx->context->pVtbl->Terminate(amf_ctx->context);
+        if (amf_ctx->lock)
+            amf_ctx->lock(amf_ctx->lock_ctx);
+        if (priv->own_context)
+            amf_ctx->context->pVtbl->Terminate(amf_ctx->context);
         amf_ctx->context->pVtbl->Release(amf_ctx->context);
+        if (amf_ctx->unlock)
+            amf_ctx->unlock(amf_ctx->lock_ctx);
         amf_ctx->context = NULL;
     }
 
-    if (amf_ctx->factory)
-        res = amf_ctx->factory->pVtbl->GetTrace(amf_ctx->factory, &trace);
+    if (amf_ctx->trace_writer == &amf_trace_writer) {
+        if (amf_ctx->factory)
+            res = amf_ctx->factory->pVtbl->GetTrace(amf_ctx->factory, &trace);
 
-    if (res == AMF_OK) {
-        trace->pVtbl->UnregisterWriter(trace, FFMPEG_AMF_WRITER_ID);
+        ff_mutex_lock(&amf_trace_lock);
+        if (!--amf_trace_users && res == AMF_OK)
+            trace->pVtbl->UnregisterWriter(trace, FFMPEG_AMF_WRITER_ID);
+        ff_mutex_unlock(&amf_trace_lock);
+        amf_ctx->trace_writer = NULL;
     }
 
     if(amf_ctx->library) {
         dlclose(amf_ctx->library);
         amf_ctx->library = NULL;
     }
-    if (amf_ctx->trace_writer) {
-        amf_writer_free(amf_ctx->trace_writer);
-    }
-
-    if (amf_ctx->lock_ctx == amf_lock_default) {
+    if (amf_ctx->lock == amf_lock_default) {
         ff_mutex_destroy((AVMutex*)amf_ctx->lock_ctx);
         av_freep(&amf_ctx->lock_ctx);
         amf_ctx->lock = NULL;
@@ -616,6 +632,52 @@ enum AMF_MEMORY_TYPE av_amf_get_memory_type(AVAMFDeviceContext *amf_ctx)
     return AMF_MEMORY_UNKNOWN;
 }
 
+static int amf_load_library(AVAMFDeviceContext* amf_ctx,  void* avcl)
+{
+    AMFInit_Fn         init_fun;
+    AMFQueryVersion_Fn version_fun;
+    AMFFactory        *factory;
+    amf_uint64         version;
+    AMF_RESULT         res;
+    void              *library;
+
+    library = dlopen(AMF_DLL_NAMEA, RTLD_NOW | RTLD_LOCAL);
+    AMF_RETURN_IF_FALSE(avcl, library != NULL,
+        AVERROR_UNKNOWN, "DLL %s failed to open\n", AMF_DLL_NAMEA);
+
+    init_fun = (AMFInit_Fn)dlsym(library, AMF_INIT_FUNCTION_NAME);
+    if (!init_fun) {
+        av_log(avcl, AV_LOG_ERROR, "DLL %s failed to find function %s\n", AMF_DLL_NAMEA, AMF_INIT_FUNCTION_NAME);
+        goto fail;
+    }
+
+    version_fun = (AMFQueryVersion_Fn)dlsym(library, AMF_QUERY_VERSION_FUNCTION_NAME);
+    if (!version_fun) {
+        av_log(avcl, AV_LOG_ERROR, "DLL %s failed to find function %s\n", AMF_DLL_NAMEA, AMF_QUERY_VERSION_FUNCTION_NAME);
+        goto fail;
+    }
+
+    res = version_fun(&version);
+    if (res != AMF_OK) {
+        av_log(avcl, AV_LOG_ERROR, "%s failed with error %d\n", AMF_QUERY_VERSION_FUNCTION_NAME, res);
+        goto fail;
+    }
+    res = init_fun(AMF_FULL_VERSION, &factory);
+    if (res != AMF_OK) {
+        av_log(avcl, AV_LOG_ERROR, "%s failed with error %d\n", AMF_INIT_FUNCTION_NAME, res);
+        goto fail;
+    }
+
+    amf_ctx->library = library;
+    amf_ctx->factory = factory;
+    amf_ctx->version = version;
+    return 0;
+
+fail:
+    dlclose(library);
+    return AVERROR_UNKNOWN;
+}
+
 static int amf_device_init(AVHWDeviceContext *ctx)
 {
     AVAMFDeviceContext *amf_ctx = ctx->hwctx;
@@ -631,6 +693,20 @@ static int amf_device_init(AVHWDeviceContext *ctx)
         0x99, 0x68, 0x93, 0xe0, 0x7e, 0xa2, 0x98, 0x4d
     };
 #endif
+
+    if (!context) {
+        av_log(ctx, AV_LOG_ERROR, "No AMF context was set.\n");
+        return AVERROR(EINVAL);
+    }
+
+    if (!amf_ctx->factory) {
+        int ret = amf_load_library(amf_ctx, ctx);
+        if (ret < 0)
+            return ret;
+    } else if (!amf_ctx->version) {
+        av_log(ctx, AV_LOG_ERROR, "The AMF runtime version must be set together with the factory.\n");
+        return AVERROR(EINVAL);
+    }
 
     if (!amf_ctx->lock) {
         amf_ctx->lock_ctx = av_mallocz(sizeof(AVMutex));
@@ -698,31 +774,6 @@ static int amf_device_init(AVHWDeviceContext *ctx)
     return 0;
 }
 
-static int amf_load_library(AVAMFDeviceContext* amf_ctx,  void* avcl)
-{
-    AMFInit_Fn         init_fun;
-    AMFQueryVersion_Fn version_fun;
-    AMF_RESULT         res;
-
-    amf_ctx->library = dlopen(AMF_DLL_NAMEA, RTLD_NOW | RTLD_LOCAL);
-    AMF_RETURN_IF_FALSE(avcl, amf_ctx->library != NULL,
-        AVERROR_UNKNOWN, "DLL %s failed to open\n", AMF_DLL_NAMEA);
-
-    init_fun = (AMFInit_Fn)dlsym(amf_ctx->library, AMF_INIT_FUNCTION_NAME);
-    AMF_RETURN_IF_FALSE(avcl, init_fun != NULL, AVERROR_UNKNOWN, "DLL %s failed to find function %s\n", AMF_DLL_NAMEA, AMF_INIT_FUNCTION_NAME);
-
-    version_fun = (AMFQueryVersion_Fn)dlsym(amf_ctx->library, AMF_QUERY_VERSION_FUNCTION_NAME);
-    AMF_RETURN_IF_FALSE(avcl, version_fun != NULL, AVERROR_UNKNOWN, "DLL %s failed to find function %s\n", AMF_DLL_NAMEA, AMF_QUERY_VERSION_FUNCTION_NAME);
-
-    amf_uint64 version;
-    res = version_fun(&version);
-    AMF_RETURN_IF_FALSE(avcl, res == AMF_OK, AVERROR_UNKNOWN, "%s failed with error %d\n", AMF_QUERY_VERSION_FUNCTION_NAME, res);
-    amf_ctx->version = version;
-    res = init_fun(AMF_FULL_VERSION, &amf_ctx->factory);
-    AMF_RETURN_IF_FALSE(avcl, res == AMF_OK, AVERROR_UNKNOWN, "%s failed with error %d\n", AMF_INIT_FUNCTION_NAME, res);
-    return 0;
-}
-
 static int amf_device_create(AVHWDeviceContext *device_ctx,
                               const char *device,
                               AVDictionary *opts, int flags)
@@ -769,10 +820,13 @@ static int amf_device_create(AVHWDeviceContext *device_ctx,
             trace->pVtbl->SetGlobalLevel(trace, level_amf);
 
             // connect AMF logger to av_log
-            ctx->trace_writer = amf_writer_alloc(device_ctx);
-            trace->pVtbl->RegisterWriter(trace, FFMPEG_AMF_WRITER_ID, (AMFTraceWriter*)ctx->trace_writer, 1);
+            ff_mutex_lock(&amf_trace_lock);
+            if (!amf_trace_users++)
+                trace->pVtbl->RegisterWriter(trace, FFMPEG_AMF_WRITER_ID, &amf_trace_writer, 1);
             trace->pVtbl->SetWriterLevel(trace, FFMPEG_AMF_WRITER_ID, level_amf);
             trace->pVtbl->EnableWriter(trace, FFMPEG_AMF_WRITER_ID, enable_log);
+            ff_mutex_unlock(&amf_trace_lock);
+            ctx->trace_writer = &amf_trace_writer;
             trace->pVtbl->SetWriterLevel(trace, AMF_TRACE_WRITER_DEBUG_OUTPUT, level_amf);
             trace->pVtbl->EnableWriter(trace, AMF_TRACE_WRITER_DEBUG_OUTPUT, enable_log);
         }
@@ -780,18 +834,20 @@ static int amf_device_create(AVHWDeviceContext *device_ctx,
 
         ret = ctx->factory->pVtbl->CreateContext(ctx->factory, &ctx->context);
         if (ret == AMF_OK) {
+            ((AMFDevicePriv *)device_ctx->hwctx)->own_context = 1;
             AMF_ASSIGN_PROPERTY_INT64(ret, ctx->context, L"DeviceSurfaceCacheSize", 50 );
             return 0;
         }
         av_log(device_ctx, AV_LOG_ERROR, "CreateContext() failed with error %d.\n", ret);
+        ret = AVERROR_EXTERNAL;
     }
-    amf_device_uninit(device_ctx);
     return ret;
 }
 
 #if CONFIG_DXVA2
-static int amf_init_from_dxva2_device(AVAMFDeviceContext * amf_ctx, AVHWDeviceContext *child_device_ctx)
+static int amf_init_from_dxva2_device(AMFDevicePriv *priv, AVHWDeviceContext *child_device_ctx)
 {
+    AVAMFDeviceContext *amf_ctx = &priv->p;
     AVDXVA2DeviceContext *hwctx = child_device_ctx->hwctx;
     IDirect3DDevice9    *device;
     HANDLE              device_handle;
@@ -837,8 +893,9 @@ static int amf_init_from_dxva2_device(AVAMFDeviceContext * amf_ctx, AVHWDeviceCo
 #endif
 
 #if CONFIG_D3D11VA
-static int amf_init_from_d3d11_device(AVAMFDeviceContext* amf_ctx, AVHWDeviceContext *child_device_ctx)
+static int amf_init_from_d3d11_device(AMFDevicePriv *priv, AVHWDeviceContext *child_device_ctx)
 {
+    AVAMFDeviceContext *amf_ctx = &priv->p;
     AMF_RESULT res;
     AVD3D11VADeviceContext *hwctx = child_device_ctx->hwctx;
     res = amf_ctx->context->pVtbl->InitDX11(amf_ctx->context, hwctx->device, AMF_DX11_1);
@@ -856,8 +913,9 @@ static int amf_init_from_d3d11_device(AVAMFDeviceContext* amf_ctx, AVHWDeviceCon
 #endif
 
 #if CONFIG_D3D12VA
-static int amf_init_from_d3d12_device(AVAMFDeviceContext* amf_ctx, AVHWDeviceContext *child_device_ctx)
+static int amf_init_from_d3d12_device(AMFDevicePriv *priv, AVHWDeviceContext *child_device_ctx)
 {
+    AVAMFDeviceContext *amf_ctx = &priv->p;
     AVD3D12VADeviceContext *hwctx = child_device_ctx->hwctx;
     AMF_RESULT res;
     AMFContext2 *context2 = NULL;
@@ -878,49 +936,281 @@ static int amf_init_from_d3d12_device(AVAMFDeviceContext* amf_ctx, AVHWDeviceCon
 }
 #endif
 
+#if CONFIG_VULKAN
+static int amf_vk_ext_enabled(const char * const *exts, int nb_exts, const char *name)
+{
+    for (int i = 0; i < nb_exts; i++)
+        if (!strcmp(exts[i], name))
+            return 1;
+    return 0;
+}
+
+// AMF loads vkGetPhysicalDeviceProperties2KHR and the VK_KHR_swapchain entry points (swapchain depends on VK_KHR_surface).
+static void amf_vulkan_log_missing_exts(AVHWDeviceContext *child_device_ctx, const AVVulkanDeviceContext *hwctx)
+{
+    static const struct {
+        const char *name;
+        int dev;
+    } required_exts[] = {
+        { VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME, 0 },
+        { VK_KHR_SURFACE_EXTENSION_NAME,                          0 },
+        { VK_KHR_SWAPCHAIN_EXTENSION_NAME,                        1 },
+    };
+    int missing = 0;
+
+    for (int i = 0; i < FF_ARRAY_ELEMS(required_exts); i++) {
+        int enabled = required_exts[i].dev ?
+            amf_vk_ext_enabled(hwctx->enabled_dev_extensions,  hwctx->nb_enabled_dev_extensions,  required_exts[i].name) :
+            amf_vk_ext_enabled(hwctx->enabled_inst_extensions, hwctx->nb_enabled_inst_extensions, required_exts[i].name);
+        if (!enabled) {
+            av_log(child_device_ctx, AV_LOG_ERROR, "Vulkan %s extension %s is not enabled.\n",
+                   required_exts[i].dev ? "device" : "instance", required_exts[i].name);
+            missing = 1;
+        }
+    }
+
+    if (missing)
+        av_log(child_device_ctx, AV_LOG_ERROR, "AMF requires them, create the Vulkan device with instance_extensions="
+               VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME "+" VK_KHR_SURFACE_EXTENSION_NAME
+               ",device_extensions=" VK_KHR_SWAPCHAIN_EXTENSION_NAME ".\n");
+}
+
+#if FF_API_VULKAN_SYNC_QUEUES
+// qf may list a family more than once and in any order. Queues are walked once each, in ascending family and
+// queue index order, so that queue locks shared with other users are always taken in the same order.
+static int amf_vk_nb_families(const AVVulkanDeviceContext *hwctx)
+{
+    int nb = 0;
+    for (int i = 0; i < hwctx->nb_qf; i++)
+        nb = FFMAX(nb, hwctx->qf[i].idx + 1);
+    return nb;
+}
+
+static int amf_vk_family_queues(const AVVulkanDeviceContext *hwctx, int family)
+{
+    int num = 0;
+    for (int i = 0; i < hwctx->nb_qf; i++)
+        if (hwctx->qf[i].idx == family)
+            num = FFMAX(num, hwctx->qf[i].num);
+    return num;
+}
+
+// AMF submits to the queues of the Vulkan device it was derived from, so its lock takes all of them.
+// The queue callbacks must allow holding several queue locks at once and need not be recursive, so no FFmpeg
+// Vulkan work may be submitted on this thread while they are held.
+static void amf_lock_vulkan(void *opaque)
+{
+    AVHWDeviceContext *vk_ctx = opaque;
+    AVVulkanDeviceContext *hwctx = vk_ctx->hwctx;
+    int nb_families = amf_vk_nb_families(hwctx);
+
+FF_DISABLE_DEPRECATION_WARNINGS
+    for (int i = 0; i < nb_families; i++) {
+        int nb_queues = amf_vk_family_queues(hwctx, i);
+        for (int j = 0; j < nb_queues; j++)
+            hwctx->lock_queue(vk_ctx, i, j);
+    }
+FF_ENABLE_DEPRECATION_WARNINGS
+}
+
+static void amf_unlock_vulkan(void *opaque)
+{
+    AVHWDeviceContext *vk_ctx = opaque;
+    AVVulkanDeviceContext *hwctx = vk_ctx->hwctx;
+    int nb_families = amf_vk_nb_families(hwctx);
+
+FF_DISABLE_DEPRECATION_WARNINGS
+    for (int i = 0; i < nb_families; i++) {
+        int nb_queues = amf_vk_family_queues(hwctx, i);
+        for (int j = 0; j < nb_queues; j++)
+            hwctx->unlock_queue(vk_ctx, i, j);
+    }
+FF_ENABLE_DEPRECATION_WARNINGS
+}
+#endif
+
+static int amf_init_from_vulkan_device(AMFDevicePriv *priv, AVHWDeviceContext *child_device_ctx)
+{
+    AVVulkanDeviceContext *hwctx = child_device_ctx->hwctx;
+    AMFVulkanDevice *vk_dev = &priv->vk_dev;
+    AMFContext1 *context1 = NULL;
+    AMFGuid guid = IID_AMFContext1();
+    AMF_RESULT res;
+
+    res = AMF_IFACE_CALL(priv->p.context, QueryInterface, &guid, (void**)&context1);
+    AMF_RETURN_IF_FALSE(child_device_ctx, res == AMF_OK, AVERROR_UNKNOWN, "QueryInterface(AMFContext1) failed with error %d\n", res);
+
+    vk_dev->cbSizeof        = sizeof(*vk_dev);
+    vk_dev->pNext           = NULL;
+    vk_dev->hInstance       = hwctx->inst;
+    vk_dev->hPhysicalDevice = hwctx->phys_dev;
+    vk_dev->hDevice         = hwctx->act_dev;
+
+    AMF_ASSIGN_PROPERTY_BOOL(res, context1, AMF_CONTEXT_VULKAN_USE_TIMELINE_SEMAPHORES, 1);
+    if (res != AMF_OK)
+        av_log(child_device_ctx, AV_LOG_WARNING, "Failed to enable Vulkan timeline semaphores on the AMF context: %d.\n", res);
+
+#if FF_API_VULKAN_SYNC_QUEUES
+    priv->p.lock     = amf_lock_vulkan;
+    priv->p.unlock   = amf_unlock_vulkan;
+    priv->p.lock_ctx = child_device_ctx;
+#endif
+    if (priv->p.lock)
+        priv->p.lock(priv->p.lock_ctx);
+    res = AMF_IFACE_CALL(context1, InitVulkan, vk_dev);
+    if (priv->p.unlock)
+        priv->p.unlock(priv->p.lock_ctx);
+    AMF_IFACE_CALL(context1, Release);
+    if (res != AMF_OK && res != AMF_ALREADY_INITIALIZED) {
+        if (res == AMF_NOT_SUPPORTED)
+            av_log(child_device_ctx, AV_LOG_ERROR, "AMF via Vulkan is not supported on the given device.\n");
+        else
+            av_log(child_device_ctx, AV_LOG_ERROR, "AMF failed to initialise on the given Vulkan device: %d.\n", res);
+
+        amf_vulkan_log_missing_exts(child_device_ctx, hwctx);
+        if (hwctx->queue_flags)
+            av_log(child_device_ctx, AV_LOG_ERROR, "The Vulkan queues were created with flags 0x%x (e.g. internally "
+                   "synchronized queues), which some AMF runtimes cannot use.\n", hwctx->queue_flags);
+
+        return AVERROR(ENODEV);
+    }
+    av_log(child_device_ctx, AV_LOG_INFO, "AMF via Vulkan.\n");
+    return 0;
+}
+#endif
 
 static int amf_device_derive(AVHWDeviceContext *device_ctx,
                               AVHWDeviceContext *child_device_ctx, AVDictionary *opts,
                               int flags)
 {
-#if CONFIG_DXVA2 || CONFIG_D3D11VA || CONFIG_D3D12VA
-    AVAMFDeviceContext        *amf_ctx = device_ctx->hwctx;
-#endif
+    int (*init_from_device)(AMFDevicePriv *, AVHWDeviceContext *);
     int ret;
-
-    ret = amf_device_create(device_ctx, "", opts, flags);
-    if(ret < 0)
-        return ret;
 
     switch (child_device_ctx->type) {
 #if CONFIG_DXVA2
     case AV_HWDEVICE_TYPE_DXVA2:
-        return amf_init_from_dxva2_device(amf_ctx, child_device_ctx);
+        init_from_device = amf_init_from_dxva2_device;
+        break;
 #endif
 #if CONFIG_D3D11VA
     case AV_HWDEVICE_TYPE_D3D11VA:
-        return amf_init_from_d3d11_device(amf_ctx, child_device_ctx);
+        init_from_device = amf_init_from_d3d11_device;
+        break;
 #endif
 #if CONFIG_D3D12VA
     case AV_HWDEVICE_TYPE_D3D12VA:
-        return amf_init_from_d3d12_device(amf_ctx, child_device_ctx);
+        init_from_device = amf_init_from_d3d12_device;
+        break;
+#endif
+#if CONFIG_VULKAN
+    case AV_HWDEVICE_TYPE_VULKAN:
+        init_from_device = amf_init_from_vulkan_device;
+        break;
 #endif
     default:
         av_log(child_device_ctx, AV_LOG_ERROR, "AMF initialisation from a %s device is not supported.\n",
                av_hwdevice_get_type_name(child_device_ctx->type));
         return AVERROR(ENOSYS);
     }
+
+    ret = amf_device_create(device_ctx, "", opts, flags);
+    if (ret < 0)
+        return ret;
+
+    return init_from_device(device_ctx->hwctx, child_device_ctx);
 }
 
-static void amf_unmap_frame(av_unused AVHWFramesContext *unused, HWMapDescriptor *hwmap)
+static void amf_unmap_frame(AVHWFramesContext *ctx, HWMapDescriptor *hwmap)
 {
+    AVAMFDeviceContext *amf_ctx = ctx->device_ctx->hwctx;
     AMFSurface1 *surface1 = hwmap->priv;
+    amf_ctx->lock(amf_ctx->lock_ctx);
     AMF_IFACE_CALL(surface1, Unmap);
+    amf_ctx->unlock(amf_ctx->lock_ctx);
     AMF_IFACE_CALL(surface1, Release);
 }
 
+#if CONFIG_D3D11VA
+static int amf_same_d3d11_device(ID3D11Device *a, ID3D11Device *b)
+{
+    static const GUID iid_unknown = { 0x00000000, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+    IUnknown *unk_a, *unk_b;
+    int same;
+
+    if (a == b)
+        return 1;
+    if (!a || !b)
+        return 0;
+    if (FAILED(a->lpVtbl->QueryInterface(a, &iid_unknown, (void **)&unk_a)))
+        return 0;
+    if (FAILED(b->lpVtbl->QueryInterface(b, &iid_unknown, (void **)&unk_b))) {
+        unk_a->lpVtbl->Release(unk_a);
+        return 0;
+    }
+    same = unk_a == unk_b;
+    unk_a->lpVtbl->Release(unk_a);
+    unk_b->lpVtbl->Release(unk_b);
+    return same;
+}
+
+static int amf_map_to_d3d11(AVHWFramesContext *ctx, AVFrame *dst, const AVFrame *src)
+{
+    AVAMFDeviceContext *amf_ctx = ctx->device_ctx->hwctx;
+    AVHWFramesContext *dst_fc;
+    AVD3D11VADeviceContext *d3d11_ctx;
+    AMFSurface *surface = (AMFSurface *)src->data[0];
+    D3D11_TEXTURE2D_DESC desc;
+    ID3D11Texture2D *texture;
+    AMFPlane *plane;
+    int ret;
+
+    AMF_RETURN_IF_FALSE(ctx, surface, AVERROR(EINVAL), "Source surface is null\n");
+    if (!dst->hw_frames_ctx)
+        return AVERROR(EINVAL);
+    dst_fc    = (AVHWFramesContext *)dst->hw_frames_ctx->data;
+    if (dst_fc->device_ctx->type != AV_HWDEVICE_TYPE_D3D11VA)
+        return AVERROR(ENOSYS);
+    d3d11_ctx = dst_fc->device_ctx->hwctx;
+    if (dst_fc->sw_format != ctx->sw_format ||
+        dst_fc->width != ctx->width || dst_fc->height != ctx->height)
+        return AVERROR(ENOSYS);
+    if (!amf_same_d3d11_device(AMF_IFACE_CALL(amf_ctx->context, GetDX11Device, AMF_DX11_0),
+                               d3d11_ctx->device)) {
+        av_log(ctx, AV_LOG_DEBUG, "The AMF context does not use the D3D11 device of the target frames.\n");
+        return AVERROR(ENOSYS);
+    }
+    if (AMF_IFACE_CALL(surface, GetMemoryType) != AMF_MEMORY_DX11)
+        return AVERROR(ENOSYS);
+
+    plane = AMF_IFACE_CALL(surface, GetPlaneAt, 0);
+    AMF_RETURN_IF_FALSE(ctx, plane, AVERROR(EINVAL), "Surface has no plane\n");
+    texture = plane->pVtbl->GetNative(plane);
+    AMF_RETURN_IF_FALSE(ctx, texture, AVERROR(EINVAL), "Surface has no D3D11 texture\n");
+    for (int i = 1; i < AMF_IFACE_CALL(surface, GetPlanesCount); i++) {
+        plane = AMF_IFACE_CALL(surface, GetPlaneAt, i);
+        if (!plane || plane->pVtbl->GetNative(plane) != texture)
+            return AVERROR(ENOSYS);
+    }
+    texture->lpVtbl->GetDesc(texture, &desc);
+    if (desc.ArraySize > 1 ||
+        desc.Width != dst_fc->width || desc.Height != dst_fc->height)
+        return AVERROR(ENOSYS);
+
+    ret = ff_hwframe_map_create(dst->hw_frames_ctx, dst, src, NULL, NULL);
+    if (ret < 0)
+        return ret;
+
+    dst->data[0] = (uint8_t *)texture;
+    dst->data[1] = 0;
+    dst->width   = src->width;
+    dst->height  = src->height;
+    return 0;
+}
+#endif
+
 static int amf_map_frame(AVHWFramesContext *device_ctx, AVFrame *dst, const AVFrame *src, int flags)
 {
+    AVAMFDeviceContext *amf_ctx = device_ctx->device_ctx->hwctx;
     AMFSurface *surface = (AMFSurface *)src->data[0];
     AMFSurface1 *surface1 = NULL;
     size_t *linesizes = NULL;
@@ -929,9 +1219,37 @@ static int amf_map_frame(AVHWFramesContext *device_ctx, AVFrame *dst, const AVFr
     const AMFGuid guid = IID_AMFSurface1();
     AMF_RESULT res = AMF_FAIL;
     size_t plane_count = 0;
+    enum AVPixelFormat format = dst->format;
+    enum AVPixelFormat sw_format;
+    AMF_SURFACE_FORMAT amf_format;
     int ret = -1;
 
+    if (format == AV_PIX_FMT_NONE && dst->hw_frames_ctx)
+        format = ((AVHWFramesContext *)dst->hw_frames_ctx->data)->format;
+#if CONFIG_D3D11VA
+    if (format == AV_PIX_FMT_D3D11) {
+        ret = amf_map_to_d3d11(device_ctx, dst, src);
+        if (ret >= 0)
+            dst->format = AV_PIX_FMT_D3D11;
+        return ret;
+    }
+#endif
+    if (format != AV_PIX_FMT_NONE &&
+        av_pix_fmt_desc_get(format)->flags & AV_PIX_FMT_FLAG_HWACCEL)
+        return AVERROR(ENOSYS);
+
     AMF_RETURN_IF_FALSE(device_ctx, surface != NULL, AVERROR(EINVAL) , "Source surface is null");
+
+    amf_format = AMF_IFACE_CALL(surface, GetFormat);
+    sw_format = av_amf_to_av_format(amf_format);
+    if (sw_format == AV_PIX_FMT_NONE)
+        return AVERROR(ENOSYS);
+    if (format != AV_PIX_FMT_NONE && format != sw_format) {
+        if (format != device_ctx->sw_format ||
+            av_av_to_amf_format(format) != amf_format)
+            return AVERROR(ENOSYS);
+        sw_format = format;
+    }
 
     res = AMF_IFACE_CALL(surface, QueryInterface, &guid, (void**)&surface1);
     AMF_RETURN_IF_FALSE(device_ctx, res == AMF_OK, AVERROR_UNKNOWN, "QueryInterface(AMFSurface1) failed with error %d\n", res);
@@ -949,14 +1267,15 @@ static int amf_map_frame(AVHWFramesContext *device_ctx, AVFrame *dst, const AVFr
     map = av_malloc_array(sizeof(uint8_t *), plane_count);
     AMF_GOTO_FAIL_IF_FALSE(device_ctx, map, AVERROR(ENOMEM), "Unable to allocate mapping buffer\n");
 
-    dst->format = av_amf_to_av_format(AMF_IFACE_CALL(surface, GetFormat));
-
+    amf_ctx->lock(amf_ctx->lock_ctx);
     res = AMF_IFACE_CALL(surface1, Map, amf_mem_flags, plane_count, linesizes, (void**)map);
+    amf_ctx->unlock(amf_ctx->lock_ctx);
     AMF_GOTO_FAIL_IF_FALSE(device_ctx, res == AMF_OK, AVERROR_UNKNOWN, "AMFSurface1->Map() failed with error %d\n", res);
 
     ret = ff_hwframe_map_create(src->hw_frames_ctx, dst, src, &amf_unmap_frame, surface1);
     AMF_GOTO_FAIL_IF_FALSE(device_ctx, ret >= 0, ret, "ff_hwframe_map_create failed with error %d\n", ret);
 
+    dst->format = sw_format;
     dst->width  = src->width;
     dst->height = src->height;
     av_frame_copy_props(dst, src);
@@ -987,7 +1306,7 @@ const HWContextType ff_hwcontext_type_amf = {
     .type                 = AV_HWDEVICE_TYPE_AMF,
     .name                 = "AMF",
 
-    .device_hwctx_size    = sizeof(AVAMFDeviceContext),
+    .device_hwctx_size    = sizeof(AMFDevicePriv),
     .frames_hwctx_size    = sizeof(AMFFramesContext),
 
     .device_create        = amf_device_create,

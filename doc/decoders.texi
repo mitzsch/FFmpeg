@@ -98,6 +98,40 @@ slice is still decoded tile-parallel, whatever this option is set to.
 
 @end table
 
+@section vvc
+Versatile Video Coding (VVC, ITU-T H.266 or ISO/IEC 23090-3) decoder.
+
+The software decoder supports monochrome, 4:2:0, 4:2:2 and 4:4:4 video
+with 8, 10, 12, 14 or 16 bits per sample.
+
+On supported devices, VAAPI can decode 8-bit and 10-bit 4:2:0 video
+conforming to the Main 10 profile.
+
+The decoder supports multilayer bitstreams. It decodes the layers of the
+target output layer set (OLS) and outputs the pictures of its output layers,
+the pictures of an access unit in ascending @code{nuh_layer_id} order. Each
+frame of a multilayer bitstream carries its @code{nuh_layer_id} in the
+@code{vvc_layer_id} frame metadata entry.
+
+An output layer set that requires decoding multiple layers is decoded
+in software.
+
+@subsection Options
+
+@table @option
+@item target_ols
+Index of the target OLS. The default of -1 follows the operating point
+information (OPI) NAL unit when it specifies an OLS. Otherwise, in the
+first access unit, select the OLS with the most layers. Among those with
+the most layers, prefer the one with the most output layers, then the
+lowest index.
+
+@item output_layer
+Output only the layer with this @code{nuh_layer_id}, which must be an output
+layer of the target OLS. The layers it depends on are still decoded. The
+default of -1 outputs all output layers of the target OLS.
+@end table
+
 @section rawvideo
 
 Raw video decoder.
@@ -304,6 +338,37 @@ BOXX files.
 A description of some of the currently available audio decoders
 follows.
 
+@section aac
+
+The native AAC, fixed-point AAC and LATM decoders accept the following
+playback gain options. MPEG-4 dynamic range control is applied to Main, LC
+and SSR streams, including HE-AAC. LTP and ER profiles retain their
+existing output gain. Gains sent before the first audio can be lost. When
+switching from HE-AAC to LC, the overlap can have the wrong gain.
+
+@table @option
+@item drc_scale
+Scale both cuts and boosts signalled by MPEG-4 AAC dynamic range control.
+The default of 0 disables them, 0.5 halves the change in dB, and 1 applies
+the full gain.
+
+@item target_level
+Set the target output level in dBFS from -70 to 0. The default of 0 disables
+normalization. When a program reference level is present, normalization
+applies independently of @option{drc_scale}. For xHE-AAC the decoder uses
+the signalled loudness metadata.
+
+@item dual_mono_mode
+Choose which dual-mono channels to play. The default @samp{auto} follows
+the channel recommendation in the packet side data when available.
+Use @samp{main} or @samp{sub} to copy the first or second channel to both
+output channels. Use @samp{both} to keep the channels separate.
+
+For Japanese ADTS that starts with channel configuration 0 and no program
+configuration element, any explicit choice, including @samp{both}, assumes
+dual mono. The @samp{auto} mode does so only with a channel recommendation.
+@end table
+
 @section ac3
 
 AC-3 audio decoder.
@@ -329,6 +394,22 @@ Audio reproduction is between full range and full compression.
 DRC enabled. Applies drc_scale asymmetrically.
 Loud sounds are fully compressed.  Soft sounds are enhanced.
 @end table
+
+@end table
+
+@section alac
+
+Apple Lossless Audio Codec decoder.
+
+@subsection ALAC Decoder options
+
+@table @option
+
+@item -rice_history_bug @var{boolean}
+Some files written by older FFmpeg ALAC encoders use an incorrect Rice history
+update after a run of zeros. To decode an affected file, set
+@option{-rice_history_bug 1} before @option{-i}. Leave this option disabled
+(the default) for correctly encoded files.
 
 @end table
 
@@ -461,6 +542,50 @@ PCM DVD-Audio decoder.
 Decodes the LPCM variant stored in DVD-Audio AOB files. Unlike DVD-Video
 LPCM it supports sample rates up to 192 kHz and allows splitting the
 channels into two groups with different quantization.
+
+@section s302m
+
+SMPTE ST 302 decoder.
+
+SMPTE ST 302 is a method for storing AES3 data format within an MPEG Transport
+Stream. AES3 streams can contain LPCM streams of 2, 4, 6 or 8 channels with a
+bit depth of 16, 20 or 24-bits at a sample rate of 48 kHz.
+They can also contain non-PCM codec streams such as AC-3 or Dolby-E.
+
+Decoding non-PCM streams directly requires that the necessary stream decoder be
+present in the build. At present, only Dolby-E decoding is supported.
+The decoded sample format, sample rate and channel layout must remain constant.
+It also requires that the carrier stream not contain a mix of other signals like
+LPCM or pauses alongside the non-PCM data. Finally, each non-PCM packet must be
+fully contained within its parent S302M packet.
+
+@subsection Options
+
+The following options are supported by the s302m decoder.
+
+@table @option
+@item non_pcm_mode @var{mode}
+Specify how to process non-PCM streams
+
+@table @samp
+@item copy
+Treat data as if it were LPCM.
+@item drop
+Discard the stream.
+@item decode_copy
+Decode if possible else treat the same as @code{copy}.
+@item decode_drop
+Decode if possible else treat the same as @code{drop}.
+@end table
+
+The default value is @code{decode_drop}. This option does not affect the processing of
+LPCM streams.
+
+@item non_pcm_options @var{options}
+Set options for non-PCM decoder using a list of key=value pairs separated by ":".
+Consult the docs for the non-PCM decoder for its options.
+
+@end table
 
 @c man end AUDIO DECODERS
 
@@ -654,6 +779,60 @@ Embed ARIB subtitle in transcoded video:
 @example
 ffmpeg -sub_type bitmap -i src.m2t -filter_complex "[0:v][0:s]overlay" -vcodec h264 dest.mp4
 @end example
+
+@section cc_dec
+
+CEA-608 closed caption decoder (@code{cc_dec}). It decodes the line 21 captions
+carried in ATSC A/53 @code{cc_data} (for example the @code{+subcc} stream of
+the @code{movie} source, or the output of the SCC demuxer) into ASS events: one
+event for each caption row, placed with @code{\pos}. Flashing, background and
+foreground attributes are mapped to ASS override tags.
+
+Each of the two fields carries two data channels. A caption is decoded when it
+is addressed to the selected field and data channel (CC1 and CC3 are channel 1
+of the first and second field, CC2 and CC4 channel 2).
+
+When 45 consecutive pairs of the selected field carry no valid data (a parity
+error, or the field's @code{cc_valid} cleared), the display is erased and stays
+off until 15 consecutive valid pairs have been received (CTA-608-E C.21). A
+packet is read as one @code{cc_data} structure, so where several were joined
+into one, a loss of data signalled in a later one is not detected.
+
+In the default mode a roll-up row is one event, from its first character to the
+next change. Use @option{real_time} to follow the text as it is typed.
+
+@subsection Options
+
+@table @option
+@item real_time
+Emit the captions as they are decoded instead of when they are complete, for
+display with a minimum delay. Default is @code{false}.
+
+@item real_time_latency_msec
+Minimum time between two periodic real-time updates, in milliseconds, while
+text is being typed or rolled. A command that changes the whole display (end of
+caption, erase display) is shown at once, and so is the update still waiting at
+the end of the stream. The range is 0 to 500. Default is @code{200}.
+
+@item data_field
+Select the field to decode: @code{first}, @code{second}, or @code{auto} (the
+default) to pick the field of the first @code{cc_data} triplet that appears. A
+stream that sends the two fields alternately may start with the second one:
+select the field explicitly in that case.
+
+@item data_channel
+Select the data channel of the field to decode, 1 (CC1 or CC3, the default) or
+2 (CC2 or CC4). Data addressed to the other channel is ignored, so a stream
+that only carries CC2 or CC4 needs this option.
+
+The @code{subtitles} filter opens its own decoder with the default options, so
+it cannot burn in such a stream directly. Decode it to a subtitle file first and
+burn that in:
+@example
+ffmpeg -data_channel 2 -i in.scc out.ass
+ffmpeg -i video.mp4 -vf subtitles=out.ass out.mp4
+@end example
+@end table
 
 @section dvbsub
 

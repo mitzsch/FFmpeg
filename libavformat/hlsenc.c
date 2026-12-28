@@ -30,6 +30,7 @@
 
 #include "libavutil/attributes_internal.h"
 #include "libavutil/avassert.h"
+#include "libavutil/common.h"
 #include "libavutil/macros.h"
 #include "libavutil/mathematics.h"
 #include "libavutil/avstring.h"
@@ -64,11 +65,6 @@ typedef enum {
     HLS_START_SEQUENCE_AS_MICROSECONDS_SINCE_EPOCH = 3,
     HLS_START_SEQUENCE_LAST, // unused
 } StartSequenceSourceType;
-
-typedef enum {
-    CODEC_ATTRIBUTE_WRITTEN = 0,
-    CODEC_ATTRIBUTE_WILL_NOT_BE_WRITTEN,
-} CodecAttributeStatus;
 
 #define KEYSIZE 16
 #define LINE_BUFFER_SIZE MAX_URL_SIZE
@@ -128,6 +124,7 @@ typedef struct VariantStream {
     AVIOContext *out_single_file;
     int packets_written;
     int init_range_length;
+    int64_t fmp4_moov_end;
     uint8_t *temp_buffer;
     uint8_t *init_buffer;
 
@@ -139,6 +136,11 @@ typedef struct VariantStream {
     int new_start;
     int start_pts_from_audio;
     double dpp;           // duration per packet
+    MOVFragmentBounds fmp4_audio_bounds;
+    int fmp4_audio_only;
+    long fmp4_start_samples;
+    int64_t fmp4_start_pts;
+    int64_t fmp4_end_pts;
     int64_t start_pts;
     int64_t end_pts;
     int64_t video_lastpos;
@@ -148,6 +150,9 @@ typedef struct VariantStream {
     int nb_entries;
     int discontinuity_set;
     int discontinuity;
+    int64_t discontinuity_sequence;
+    int discontinuity_sequence_set;
+    int discont_start_in_playlist;
     int reference_stream_index;
 
     int64_t total_size;
@@ -179,8 +184,7 @@ typedef struct VariantStream {
     char iv_string[KEYSIZE*2 + 1];
 
     AVStream **streams;
-    char codec_attr[128];
-    CodecAttributeStatus attr_status;
+    char (*codec_str)[64]; ///< codec string of each stream, for the master playlist
     unsigned int nb_streams;
     int m3u8_created; /* status of media play-list creation */
     int is_default; /* default status of audio group */
@@ -227,6 +231,7 @@ typedef struct HLSContext {
 
     int encrypt;
     char *key;
+    char *key_uri_string;
     char *key_url;
     char *iv;
     char *key_basename;
@@ -237,6 +242,11 @@ typedef struct HLSContext {
     char key_uri[LINE_BUFFER_SIZE + 1];
     char key_string[KEYSIZE*2 + 1];
     char iv_string[KEYSIZE*2 + 1];
+    uint8_t *encryption_key;
+    int encryption_key_len;
+    uint8_t *encryption_kid;
+    int encryption_kid_len;
+    char kid_string[KEYSIZE * 2 + 1];
     AVDictionary *vtt_format_options;
 
     char *method;
@@ -348,35 +358,40 @@ static void set_http_options(AVFormatContext *s, AVDictionary **options, HLSCont
         av_dict_set(options, "headers", c->headers, 0);
 }
 
-static void write_codec_attr(AVStream *st, VariantStream *vs)
+/* Other streams, such as timed ID3, are not listed in CODECS. */
+static int needs_codec_str(const AVStream *st)
 {
-    int codec_strlen = strlen(vs->codec_attr);
-    char attr[64];
-    AVBPrint buffer;
+    return st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO ||
+           st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO;
+}
 
-    if (st->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE)
-        return;
-    if (vs->attr_status == CODEC_ATTRIBUTE_WILL_NOT_BE_WRITTEN)
-        return;
-
-    av_bprint_init_for_buffer(&buffer, attr, sizeof(attr));
-    if (ff_make_codec_str(vs->avf, st->codecpar, &st->avg_frame_rate,
-                          &buffer) < 0 ||
-        !av_bprint_is_complete(&buffer))
-        goto fail;
-
-    // Don't write the same attribute multiple times
-    if (!av_stristr(vs->codec_attr, attr)) {
-        snprintf(vs->codec_attr + codec_strlen,
-                 sizeof(vs->codec_attr) - codec_strlen,
-                 "%s%s", codec_strlen ? "," : "", attr);
+/* Whether every audio and video stream had a packet, which gives its codec string.
+ * At the end, streams without packets use their parameters. */
+static int has_codec_strs(VariantStream *vs, int final)
+{
+    for (int i = 0, inner = 0; i < vs->nb_streams; i++) {
+        const AVStream *st = vs->streams[i];
+        if (st->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE)
+            continue;
+        if (needs_codec_str(st) && !vs->codec_str[i][0]) {
+            if (!final)
+                return 0;
+            ff_make_segment_codec_str(vs->avf, vs->avf->streams[inner], NULL, &st->avg_frame_rate,
+                                      vs->codec_str[i], sizeof(vs->codec_str[i]));
+        }
+        inner++;
     }
-    return;
+    return 1;
+}
 
-fail:
-    vs->codec_attr[0] = '\0';
-    vs->attr_status = CODEC_ATTRIBUTE_WILL_NOT_BE_WRITTEN;
-    return;
+static void append_variant_codecs(AVBPrint *codecs, const VariantStream *vs)
+{
+    for (int i = 0; i < vs->nb_streams; i++) {
+        const char *str = vs->codec_str[i];
+
+        if (*str && !av_match_list(str, codecs->str, ','))
+            av_bprintf(codecs, "%s%s", codecs->len ? "," : "", str);
+    }
 }
 
 static int replace_str_data_in_filename(char **s, const char *filename, char placeholder, const char *datastring)
@@ -477,7 +492,7 @@ static void write_styp(AVIOContext *pb)
     ffio_wfourcc(pb, "msix");
 }
 
-static int flush_dynbuf(VariantStream *vs, int *range_length)
+static int flush_dynbuf(VariantStream *vs, int *range_length, int final)
 {
     AVFormatContext *ctx = vs->avf;
 
@@ -485,8 +500,11 @@ static int flush_dynbuf(VariantStream *vs, int *range_length)
         return AVERROR(EINVAL);
     }
 
-    // flush
-    av_write_frame(ctx, NULL);
+    if (!final) {
+        int ret = av_write_frame(ctx, NULL);
+        if (ret < 0)
+            return ret;
+    }
 
     // write out to file
     *range_length = avio_close_dyn_buf(ctx->pb, &vs->temp_buffer);
@@ -495,7 +513,7 @@ static int flush_dynbuf(VariantStream *vs, int *range_length)
     avio_flush(vs->out);
 
     // re-open buffer
-    return avio_open_dyn_buf(&ctx->pb);
+    return final ? 0 : avio_open_dyn_buf(&ctx->pb);
 }
 
 static void reflush_dynbuf(VariantStream *vs, int *range_length)
@@ -508,8 +526,7 @@ static int hls_write_init_file(AVFormatContext *s, VariantStream *vs)
 {
     HLSContext *hls = s->priv_data;
     AVFormatContext *oc = vs->avf;
-    const MOVMuxContext *mov = oc->priv_data;
-    int64_t init_size = mov->moov_end;
+    int64_t init_size = vs->fmp4_moov_end;
     AVIOContext *media_pb;
     uint8_t *buffer, *init_buffer = NULL;
     int buffer_size, ret;
@@ -685,32 +702,71 @@ fail:
     return ret;
 }
 
+static int check_encryption_key(AVFormatContext *s, const uint8_t *key)
+{
+    HLSContext *hls = s->priv_data;
+
+    if (hls->encryption_key && memcmp(key, hls->encryption_key, KEYSIZE)) {
+        av_log(s, AV_LOG_ERROR, "encryption_key differs from the HLS key\n");
+        return AVERROR(EINVAL);
+    }
+    return 0;
+}
+
+static int hls_write_key_file(AVFormatContext *s, const uint8_t key[KEYSIZE])
+{
+    HLSContext *hls = s->priv_data;
+    AVDictionary *options = NULL;
+    AVIOContext *pb;
+    int ret;
+
+    set_http_options(s, &options, hls);
+    ret = s->io_open(s, &pb, hls->key_file, AVIO_FLAG_WRITE, &options);
+    av_dict_free(&options);
+    if (ret < 0)
+        return ret;
+    avio_seek(pb, 0, SEEK_CUR);
+    avio_write(pb, key, KEYSIZE);
+    return ff_format_io_close(s, &pb);
+}
+
 static int do_encrypt(AVFormatContext *s, VariantStream *vs)
 {
     HLSContext *hls = s->priv_data;
     int ret;
-    int len;
-    AVIOContext *pb;
     uint8_t key[KEYSIZE];
-    char * key_basename_source = (hls->master_m3u8_url) ? hls->master_m3u8_url : s->url;
 
-    len = strlen(key_basename_source) + 4 + 1;
-    hls->key_basename = av_mallocz(len);
-    if (!hls->key_basename)
-        return AVERROR(ENOMEM);
-
-    av_strlcpy(hls->key_basename, key_basename_source, len);
-    av_strlcat(hls->key_basename, ".key", len);
-
-    if (hls->key_url) {
-        av_strlcpy(hls->key_file, hls->key_url, sizeof(hls->key_file));
-        av_strlcpy(hls->key_uri, hls->key_url, sizeof(hls->key_uri));
+    if (hls->key_url || hls->key_uri_string) {
+        if (hls->key_url)
+            av_strlcpy(hls->key_file, hls->key_url, sizeof(hls->key_file));
+        if (hls->key_uri_string)
+            av_strlcpy(hls->key_uri, hls->key_uri_string, sizeof(hls->key_uri));
+        else if (hls->key_url) // Maintain the old behavior or key_url being used for both key_file and key_uri
+            av_strlcpy(hls->key_uri, hls->key_url, sizeof(hls->key_uri));
     } else {
+        const char *playlist = hls->master_m3u8_url ? hls->master_m3u8_url : s->url;
+        const char *end = playlist + strlen(playlist);
+        const char *slash = "";
+
+        /* The key is a separate HTTP resource, not a change to the query. */
+        if (ff_is_http_proto(playlist)) {
+            URLComponents uc;
+
+            ret = ff_url_decompose(&uc, playlist, NULL);
+            if (ret < 0)
+                return ret;
+            end = uc.url_component_end_path;
+            if (end == uc.path)
+                slash = "/";
+        }
+        hls->key_basename = av_asprintf("%.*s%s.key%s", (int)(end - playlist), playlist, slash, end);
+        if (!hls->key_basename)
+            return AVERROR(ENOMEM);
         av_strlcpy(hls->key_file, hls->key_basename, sizeof(hls->key_file));
         av_strlcpy(hls->key_uri, hls->key_basename, sizeof(hls->key_uri));
     }
 
-    if (!*hls->iv_string) {
+    if (hls->segment_type == SEGMENT_TYPE_MPEGTS && !*hls->iv_string) {
         uint8_t iv[16] = { 0 };
         char buf[33];
 
@@ -737,9 +793,10 @@ static int do_encrypt(AVFormatContext *s, VariantStream *vs)
     }
 
     if (!*hls->key_string) {
-        AVDictionary *options = NULL;
         if (!hls->key) {
-            if ((ret = av_random_bytes(key, sizeof(key))) < 0) {
+            if (hls->segment_type == SEGMENT_TYPE_FMP4 && hls->encryption_key) {
+                memcpy(key, hls->encryption_key, KEYSIZE);
+            } else if ((ret = av_random_bytes(key, sizeof(key))) < 0) {
                 av_log(s, AV_LOG_ERROR, "Cannot generate a strong random key\n");
                 return ret;
             }
@@ -748,21 +805,34 @@ static int do_encrypt(AVFormatContext *s, VariantStream *vs)
             return AVERROR(EINVAL);
         } else {
             memcpy(key, hls->key, sizeof(key));
+            ret = check_encryption_key(s, key);
+            if (ret < 0)
+                return ret;
         }
 
+        if (hls->segment_type == SEGMENT_TYPE_MPEGTS) {
+            ret = hls_write_key_file(s, key);
+            if (ret < 0)
+                return ret;
+        }
         ff_data_to_hex(hls->key_string, key, sizeof(key), 0);
-        set_http_options(s, &options, hls);
-        ret = s->io_open(s, &pb, hls->key_file, AVIO_FLAG_WRITE, &options);
-        av_dict_free(&options);
-        if (ret < 0)
-            return ret;
-        avio_seek(pb, 0, SEEK_CUR);
-        avio_write(pb, key, KEYSIZE);
-        ff_format_io_close(s, &pb);
     }
     return 0;
 }
 
+
+static int hls_open_key_input(AVFormatContext *s, AVIOContext **pb, const char *url)
+{
+    AVDictionary *options = NULL;
+    int ret;
+
+    set_http_options(s, &options, s->priv_data);
+    /* Let the protocol select its read method. */
+    av_dict_set(&options, "method", NULL, 0);
+    ret = s->io_open(s, pb, url, AVIO_FLAG_READ, &options);
+    av_dict_free(&options);
+    return ret;
+}
 
 static int hls_encryption_start(AVFormatContext *s,  VariantStream *vs)
 {
@@ -770,11 +840,8 @@ static int hls_encryption_start(AVFormatContext *s,  VariantStream *vs)
     int ret;
     AVIOContext *pb;
     uint8_t key[KEYSIZE];
-    AVDictionary *options = NULL;
 
-    set_http_options(s, &options, hls);
-    ret = s->io_open(s, &pb, hls->key_info_file, AVIO_FLAG_READ, &options);
-    av_dict_free(&options);
+    ret = hls_open_key_input(s, &pb, hls->key_info_file);
     if (ret < 0) {
         av_log(hls, AV_LOG_ERROR,
                "error opening key info file %s\n", hls->key_info_file);
@@ -802,9 +869,7 @@ static int hls_encryption_start(AVFormatContext *s,  VariantStream *vs)
         return AVERROR(EINVAL);
     }
 
-    set_http_options(s, &options, hls);
-    ret = s->io_open(s, &pb, vs->key_file, AVIO_FLAG_READ, &options);
-    av_dict_free(&options);
+    ret = hls_open_key_input(s, &pb, vs->key_file);
     if (ret < 0) {
         av_log(hls, AV_LOG_ERROR, "error opening key file %s\n", vs->key_file);
         return ret;
@@ -818,9 +883,27 @@ static int hls_encryption_start(AVFormatContext *s,  VariantStream *vs)
             ret = AVERROR(EINVAL);
         return ret;
     }
+    ret = check_encryption_key(s, key);
+    if (ret < 0)
+        return ret;
     ff_data_to_hex(vs->key_string, key, sizeof(key), 0);
 
     return 0;
+}
+
+static int hls_open_fmp4_output(AVFormatContext *s, VariantStream *vs)
+{
+    HLSContext *hls = s->priv_data;
+    AVDictionary *options = NULL;
+    const char *filename = (hls->flags & HLS_SINGLE_FILE) ? vs->basename : vs->base_output_dirname;
+    int ret;
+
+    set_http_options(s, &options, hls);
+    ret = hlsenc_io_open(s, &vs->out, filename, &options);
+    av_dict_free(&options);
+    if (ret < 0)
+        av_log(s, AV_LOG_ERROR, "Failed to open segment '%s'\n", filename);
+    return ret;
 }
 
 static int hls_mux_init(AVFormatContext *s, VariantStream *vs)
@@ -829,7 +912,6 @@ static int hls_mux_init(AVFormatContext *s, VariantStream *vs)
     HLSContext *hls = s->priv_data;
     AVFormatContext *oc;
     AVFormatContext *vtt_oc = NULL;
-    int byterange_mode = (hls->flags & HLS_SINGLE_FILE) || (hls->max_seg_size > 0);
     int remaining_options;
     int i, ret;
 
@@ -912,30 +994,34 @@ static int hls_mux_init(AVFormatContext *s, VariantStream *vs)
     if ((ret = avio_open_dyn_buf(&oc->pb)) < 0)
         return ret;
 
+    ret = av_dict_copy(&options, hls->format_options, 0);
+    if (ret < 0)
+        goto fail_options;
     if (hls->segment_type == SEGMENT_TYPE_FMP4) {
-        set_http_options(s, &options, hls);
-        if (byterange_mode) {
-            ret = hlsenc_io_open(s, &vs->out, vs->basename, &options);
-        } else {
-            ret = hlsenc_io_open(s, &vs->out, vs->base_output_dirname, &options);
+        if (hls->encrypt || hls->key_info_file) {
+            /* Set the key directly: av_opt_set_dict2() logs rejected values. */
+            if ((ret = av_dict_set(&options, "encryption_key", NULL, 0)) < 0 ||
+                (ret = av_opt_set(oc->priv_data, "encryption_key", vs->key_string, 0)) < 0 ||
+                (ret = av_dict_set(&options, "encryption_scheme", "cenc-aes-cbc", 0)) < 0 ||
+                (ret = av_dict_set(&options, "encryption_kid", hls->kid_string, 0)) < 0)
+                goto fail_options;
         }
-        av_dict_free(&options);
-    }
-    if (ret < 0) {
-        av_log(s, AV_LOG_ERROR, "Failed to open segment '%s'\n", vs->fmp4_init_filename);
-        return ret;
-    }
+        if ((ret = av_dict_set(&options, "fflags", "-autobsf", 0)) < 0 ||
+            (ret = av_dict_set(&options, "movflags", "+frag_custom+dash+delay_moov+skip_trailer", AV_DICT_APPEND)) < 0)
+            goto fail_options;
 
-    av_dict_copy(&options, hls->format_options, 0);
-    if (hls->segment_type == SEGMENT_TYPE_FMP4) {
-        av_dict_set(&options, "fflags", "-autobsf", 0);
-        av_dict_set(&options, "movflags", "+frag_custom+dash+delay_moov", AV_DICT_APPEND);
+        if (!hls->encrypt && !hls->key_info_file) {
+            ret = hls_open_fmp4_output(s, vs);
+            if (ret < 0)
+                goto fail_options;
+        }
     } else {
         /* We only require one PAT/PMT per segment. */
         char period[21];
         snprintf(period, sizeof(period), "%d", (INT_MAX / 2) - 1);
-        av_dict_set(&options, "sdt_period", period, AV_DICT_DONT_OVERWRITE);
-        av_dict_set(&options, "pat_period", period, AV_DICT_DONT_OVERWRITE);
+        if ((ret = av_dict_set(&options, "sdt_period", period, AV_DICT_DONT_OVERWRITE)) < 0 ||
+            (ret = av_dict_set(&options, "pat_period", period, AV_DICT_DONT_OVERWRITE)) < 0)
+            goto fail_options;
     }
     ret = avformat_init_output(oc, &options);
     remaining_options = av_dict_count(options);
@@ -946,8 +1032,29 @@ static int hls_mux_init(AVFormatContext *s, VariantStream *vs)
         av_log(s, AV_LOG_ERROR, "Some of the provided format options are not recognized\n");
         return AVERROR(EINVAL);
     }
+    if (hls->segment_type == SEGMENT_TYPE_FMP4) {
+        MOVMuxContext *mov = oc->priv_data;
+
+        mov->moov_end = &vs->fmp4_moov_end;
+
+        /* The child's buffer does not represent the whole output once HLS
+         * has published its initialization section or a media segment. */
+        if (mov->flags & FF_MOV_FLAG_GLOBAL_SIDX) {
+            av_log(s, AV_LOG_WARNING, "Ignoring global_sidx for HLS; no sidx boxes will be written\n");
+            mov->flags &= ~FF_MOV_FLAG_GLOBAL_SIDX;
+            mov->flags |= FF_MOV_FLAG_SKIP_SIDX;
+        }
+        if (mov->flags & FF_MOV_FLAG_HYBRID_FRAGMENTED) {
+            av_log(s, AV_LOG_WARNING, "Ignoring hybrid_fragmented for HLS\n");
+            mov->flags &= ~FF_MOV_FLAG_HYBRID_FRAGMENTED;
+        }
+    }
     avio_flush(oc->pb);
     return 0;
+
+fail_options:
+    av_dict_free(&options);
+    return ret;
 }
 
 static HLSSegment *find_segment_by_filename(HLSSegment *segment, const char *filename)
@@ -1093,6 +1200,24 @@ static int sls_flag_use_localtime_filename(AVFormatContext *oc, HLSContext *c, V
     return 0;
 }
 
+static void hls_increment_discontinuity_sequence(VariantStream *vs)
+{
+    if (vs->discontinuity_sequence < INT64_MAX)
+        vs->discontinuity_sequence++;
+}
+
+static void hls_update_discontinuity_sequence(VariantStream *vs,
+                                              const HLSSegment *segment)
+{
+    if (vs->discont_start_in_playlist) {
+        hls_increment_discontinuity_sequence(vs);
+        vs->discont_start_in_playlist = 0;
+    }
+
+    if (segment && segment->discont)
+        hls_increment_discontinuity_sequence(vs);
+}
+
 /* Create a new segment and append it to the segment list */
 static int hls_append_segment(struct AVFormatContext *s, HLSContext *hls,
                               VariantStream *vs, double duration, int64_t pos,
@@ -1176,6 +1301,7 @@ static int hls_append_segment(struct AVFormatContext *s, HLSContext *hls,
         en = vs->segments;
         if (!en->next->discont_program_date_time && !en->discont_program_date_time)
             vs->initial_prog_date_time += en->duration;
+        hls_update_discontinuity_sequence(vs, en);
         vs->segments = en->next;
         if (en && hls->flags & HLS_DELETE_SEGMENTS &&
                 !(hls->flags & HLS_SINGLE_FILE)) {
@@ -1256,6 +1382,19 @@ static int parse_playlist(AVFormatContext *s, const char *url, VariantStream *vs
             else {
               av_log(hls, AV_LOG_DEBUG, "Found playlist sequence number: %"PRId64"\n", tmp_sequence);
               vs->sequence = tmp_sequence;
+            }
+        } else if (av_strstart(line, "#EXT-X-DISCONTINUITY-SEQUENCE:", &ptr)) {
+            int64_t tmp_sequence = strtoll(ptr, NULL, 10);
+            if (tmp_sequence < 0) {
+                av_log(hls, AV_LOG_WARNING,
+                       "Found playlist discontinuity sequence number was negative: %"PRId64", omitting\n",
+                       tmp_sequence);
+            } else {
+                av_log(hls, AV_LOG_DEBUG,
+                       "Found playlist discontinuity sequence number: %"PRId64"\n",
+                       tmp_sequence);
+                vs->discontinuity_sequence = tmp_sequence;
+                vs->discontinuity_sequence_set = 1;
             }
         } else if (av_strstart(line, "#EXT-X-DISCONTINUITY", &ptr)) {
             is_segment = 1;
@@ -1439,9 +1578,11 @@ static int create_master_playlist(AVFormatContext *s,
 
     input_vs->m3u8_created = 1;
     if (!hls->master_m3u8_created) {
-        /* For the first time, wait until all the media playlists are created */
+        /* For the first time, wait until all the media playlists are created
+         * and, as in DASH, for one packet of every stream */
         for (i = 0; i < hls->nb_varstreams; i++)
-            if (!hls->var_streams[i].m3u8_created)
+            if (!hls->var_streams[i].m3u8_created ||
+                !has_codec_strs(&hls->var_streams[i], final))
                 return 0;
     } else {
          /* Keep publishing the master playlist at the configured rate */
@@ -1495,6 +1636,9 @@ static int create_master_playlist(AVFormatContext *s,
 
     /* For variant streams with video add #EXT-X-STREAM-INF tag with attributes*/
     for (i = 0; i < hls->nb_varstreams; i++) {
+        char codec_attr[128];
+        AVBPrint codecs;
+
         vs = &(hls->var_streams[i]);
 
         m3u8_rel_name = get_relative_url(hls->master_m3u8_url, vs->m3u8_name);
@@ -1503,6 +1647,8 @@ static int create_master_playlist(AVFormatContext *s,
             goto fail;
         }
 
+        av_bprint_init_for_buffer(&codecs, codec_attr, sizeof(codec_attr));
+        append_variant_codecs(&codecs, vs);
         vid_st = NULL;
         aud_st = NULL;
         for (j = 0; j < vs->nb_streams; j++) {
@@ -1527,6 +1673,7 @@ static int create_master_playlist(AVFormatContext *s,
                 if (!temp_vs->has_video && !temp_vs->has_subtitle &&
                     temp_vs->agroup &&
                     !av_strcasecmp(temp_vs->agroup, vs->agroup)) {
+                    append_variant_codecs(&codecs, temp_vs);
                     if (!aud_st)
                         aud_st = temp_vs->streams[0];
                     if (temp_vs->streams[0]->codecpar->bit_rate >
@@ -1535,6 +1682,9 @@ static int create_master_playlist(AVFormatContext *s,
                 }
             }
         }
+
+        if (!av_bprint_is_complete(&codecs))
+            codec_attr[0] = '\0';
 
         if (final) {
             bandwidth = vs->max_bitrate;
@@ -1578,11 +1728,11 @@ static int create_master_playlist(AVFormatContext *s,
 
         if (!hls->has_default_key || !hls->has_video_m3u8) {
             ff_hls_write_stream_info(vid_st, hls->m3u8_out, bandwidth, avg_bandwidth, m3u8_rel_name,
-                    aud_st ? vs->agroup : NULL, vs->codec_attr, ccgroup, sgroup);
+                    aud_st ? vs->agroup : NULL, codec_attr, ccgroup, sgroup);
         } else {
             if (vid_st) {
                 ff_hls_write_stream_info(vid_st, hls->m3u8_out, bandwidth, avg_bandwidth, m3u8_rel_name,
-                                         aud_st ? vs->agroup : NULL, vs->codec_attr, ccgroup, sgroup);
+                                         aud_st ? vs->agroup : NULL, codec_attr, ccgroup, sgroup);
             }
         }
     }
@@ -1615,6 +1765,8 @@ static int hls_window(AVFormatContext *s, int last, VariantStream *vs)
     double prog_date_time = vs->initial_prog_date_time;
     double *prog_date_time_p = (hls->flags & HLS_PROGRAM_DATE_TIME) ? &prog_date_time : NULL;
     int byterange_mode = (hls->flags & HLS_SINGLE_FILE) || (hls->max_seg_size > 0);
+    int write_discontinuity_sequence = (hls->flags & HLS_APPEND_LIST) || (hls->flags & HLS_DISCONT_START) || vs->discontinuity_sequence_set;
+    int discont_start_written = 0;
 
     hls->version = 2;
     if (!(hls->flags & HLS_ROUND_DURATIONS)) {
@@ -1658,9 +1810,16 @@ static int hls_window(AVFormatContext *s, int last, VariantStream *vs)
     ff_hls_write_playlist_header(byterange_mode ? hls->m3u8_out : vs->out, hls->version, hls->allowcache,
                                  target_duration, sequence, hls->pl_type, hls->flags & HLS_I_FRAMES_ONLY);
 
+    if (write_discontinuity_sequence) {
+        ff_hls_write_discontinuity_sequence(byterange_mode ? hls->m3u8_out : vs->out, vs->discontinuity_sequence);
+    }
+
     if ((hls->flags & HLS_DISCONT_START) && sequence==hls->start_sequence && vs->discontinuity_set==0) {
         avio_printf(byterange_mode ? hls->m3u8_out : vs->out, "#EXT-X-DISCONTINUITY\n");
         vs->discontinuity_set = 1;
+        vs->discont_start_in_playlist = 1;
+
+        discont_start_written = 1;
     }
     if (vs->has_video && (hls->flags & HLS_INDEPENDENT_SEGMENTS)) {
         avio_printf(byterange_mode ? hls->m3u8_out : vs->out, "#EXT-X-INDEPENDENT-SEGMENTS\n");
@@ -1668,8 +1827,11 @@ static int hls_window(AVFormatContext *s, int last, VariantStream *vs)
     for (en = vs->segments; en; en = en->next) {
         if ((hls->encrypt || hls->key_info_file) && (!key_uri || strcmp(en->key_uri, key_uri) ||
                                     av_strcasecmp(en->iv_string, iv_string))) {
-            avio_printf(byterange_mode ? hls->m3u8_out : vs->out, "#EXT-X-KEY:METHOD=AES-128,URI=\"%s\"", en->key_uri);
-            if (*en->iv_string)
+            avio_printf(byterange_mode ? hls->m3u8_out : vs->out,
+                        "#EXT-X-KEY:METHOD=%s,URI=\"%s\"",
+                        hls->segment_type == SEGMENT_TYPE_FMP4 ? "SAMPLE-AES" : "AES-128",
+                        en->key_uri);
+            if (hls->segment_type != SEGMENT_TYPE_FMP4 && *en->iv_string)
                 avio_printf(byterange_mode ? hls->m3u8_out : vs->out, ",IV=0x%s", en->iv_string);
             avio_printf(byterange_mode ? hls->m3u8_out : vs->out, "\n");
             key_uri = en->key_uri;
@@ -1707,6 +1869,17 @@ static int hls_window(AVFormatContext *s, int last, VariantStream *vs)
         }
         ff_hls_write_playlist_header(hls->sub_m3u8_out, hls->version, hls->allowcache,
                                      target_duration, sequence, PLAYLIST_TYPE_NONE, 0);
+
+        if (write_discontinuity_sequence) {
+            ff_hls_write_discontinuity_sequence(hls->sub_m3u8_out,
+                                                vs->discontinuity_sequence);
+        }
+
+        // To sync discontinuity sequence between main and sub playlists
+        if (write_discontinuity_sequence && discont_start_written) {
+            avio_printf(hls->sub_m3u8_out, "#EXT-X-DISCONTINUITY\n");
+        }
+
         for (en = vs->segments; en; en = en->next) {
             ret = ff_hls_write_file_entry(hls->sub_m3u8_out, en->discont, byterange_mode,
                                           en->duration, 0, en->size, en->pos,
@@ -1740,7 +1913,24 @@ fail:
     return ret;
 }
 
-static int hls_start(AVFormatContext *s, VariantStream *vs)
+static int hls_start_vtt(AVFormatContext *s, VariantStream *vs, AVDictionary **options)
+{
+    HLSContext *hls = s->priv_data;
+    AVFormatContext *vtt = vs->vtt_avf;
+    int ret;
+
+    if (!vs->vtt_basename)
+        return 0;
+
+    set_http_options(s, options, hls);
+    ret = hlsenc_io_open(s, &vtt->pb, vtt->url, options);
+    if (ret < 0)
+        return hls->ignore_io_errors ? 0 : ret;
+
+    return avformat_write_header(vtt, NULL);
+}
+
+static int hls_start(AVFormatContext *s, VariantStream *vs, int defer_vtt)
 {
     HLSContext *c = s->priv_data;
     AVFormatContext *oc = vs->avf;
@@ -1833,12 +2023,8 @@ static int hls_start(AVFormatContext *s, VariantStream *vs)
         ff_format_set_url(oc, new_name);
     }
 
-    if (c->key_info_file || c->encrypt) {
-        if (c->segment_type == SEGMENT_TYPE_FMP4) {
-            av_log(s, AV_LOG_ERROR, "Encrypted fmp4 not yet supported\n");
-            return AVERROR_PATCHWELCOME;
-        }
-
+    if ((c->key_info_file || c->encrypt) &&
+        c->segment_type == SEGMENT_TYPE_MPEGTS) {
         if (c->key_info_file && c->encrypt) {
             av_log(s, AV_LOG_WARNING, "Cannot use both -hls_key_info_file and -hls_enc,"
                   " ignoring -hls_enc\n");
@@ -1902,23 +2088,12 @@ static int hls_start(AVFormatContext *s, VariantStream *vs)
 
         }
     }
-    if (vs->vtt_basename) {
-        set_http_options(s, &options, c);
-        if ((err = hlsenc_io_open(s, &vtt_oc->pb, vtt_oc->url, &options)) < 0) {
-            if (c->ignore_io_errors)
-                err = 0;
-            goto fail;
-        }
-    }
+    if (!defer_vtt)
+        err = hls_start_vtt(s, vs, &options);
+    else
+        err = 0;
     av_dict_free(&options);
-
-    if (vs->vtt_basename) {
-        err = avformat_write_header(vtt_oc,NULL);
-        if (err < 0)
-            return err;
-    }
-
-    return 0;
+    return err;
 fail:
     av_dict_free(&options);
 
@@ -2043,6 +2218,60 @@ fail:
     av_freep(&orig_buf_dup);
     av_freep(&mod_buf_dup);
     return ret;
+}
+
+static int hls_append_segment_pattern(const char *url, const char *pattern,
+                                      char **filename)
+{
+    URLComponents uc;
+    const char *name = url;
+    const char *proto;
+    const char *extension = NULL;
+    const char *path_end;
+    const char *path;
+    const char *p;
+    int add_slash = 0;
+    int is_file;
+    int ret;
+
+    /* Classify the underlying protocol before applying URL syntax. */
+    while (av_strstart(name, "crypto:", &name) ||
+           av_strstart(name, "crypto+", &name))
+        ;
+    proto = avio_find_protocol_name(name);
+    is_file = (proto && !strcmp(proto, "file")) || is_dos_path(name) ||
+              av_strstart(name, "file:", NULL);
+    if (!is_file) {
+        ret = ff_url_decompose(&uc, name, NULL);
+        if (ret < 0)
+            return ret;
+        is_file = !URL_COMPONENT_HAVE(uc, scheme);
+    }
+
+    path_end = url + strlen(url);
+    if (is_file) {
+        /* Preserve file naming, including literal '?' and '#' characters. */
+        extension = strrchr(url, '.');
+    } else {
+        path = uc.path;
+        path_end = uc.url_component_end_path;
+        add_slash = path == path_end && URL_COMPONENT_HAVE(uc, authority);
+        for (p = path_end; p > path; p--)
+            if (p[-1] == '/' || (HAVE_DOS_PATHS && p[-1] == '\\'))
+                break;
+        path = p;
+
+        for (p = path; p < path_end; p++)
+            if (*p == '.')
+                extension = p;
+    }
+
+    if (!extension)
+        extension = path_end;
+
+    *filename = av_asprintf("%.*s%s%s%s", (int)(extension - url), url,
+                            add_slash ? "/" : "", pattern, path_end);
+    return *filename ? 0 : AVERROR(ENOMEM);
 }
 
 static int get_nth_codec_stream_index(AVFormatContext *s,
@@ -2369,16 +2598,63 @@ fail:
 static int hls_write_header(AVFormatContext *s)
 {
     HLSContext *hls = s->priv_data;
+    int encrypted_fmp4 = hls->segment_type == SEGMENT_TYPE_FMP4 &&
+                         (hls->encrypt || hls->key_info_file);
     int ret, i, j;
     VariantStream *vs = NULL;
+
+    if (encrypted_fmp4) {
+        /* Validate all children before replacing the key or media files. */
+        for (i = 0; i < hls->nb_varstreams; i++) {
+            vs = &hls->var_streams[i];
+            ret = avformat_write_header(vs->avf, NULL);
+            if (ret < 0)
+                return ret;
+            if (vs->vtt_avf) {
+                ret = avformat_init_output(vs->vtt_avf, NULL);
+                if (ret < 0)
+                    return ret;
+            }
+        }
+
+        if (!hls->key_info_file) {
+            uint8_t key[KEYSIZE];
+
+            ff_hex_to_data(key, hls->key_string);
+            ret = hls_write_key_file(s, key);
+            if (ret < 0)
+                return ret;
+        }
+
+        for (i = 0; i < hls->nb_varstreams; i++) {
+            AVDictionary *options = NULL;
+
+            vs = &hls->var_streams[i];
+            ret = hls_open_fmp4_output(s, vs);
+            if (ret < 0)
+                return ret;
+
+            ret = hls_start_vtt(s, vs, &options);
+            av_dict_free(&options);
+            if (ret < 0)
+                return ret;
+        }
+    }
 
     for (i = 0; i < hls->nb_varstreams; i++) {
         int subtitle_streams = 0;
         vs = &hls->var_streams[i];
 
-        ret = avformat_write_header(vs->avf, NULL);
-        if (ret < 0)
-            return ret;
+        if (!encrypted_fmp4) {
+            ret = avformat_write_header(vs->avf, NULL);
+            if (ret < 0)
+                return ret;
+        }
+        vs->fmp4_audio_only = hls->segment_type == SEGMENT_TYPE_FMP4 &&
+                              vs->avf->nb_streams == 1 &&
+                              vs->avf->streams[0]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO;
+        if (vs->fmp4_audio_only)
+            ff_mov_set_audio_fragment_bounds(vs->avf, 0, &vs->fmp4_audio_bounds);
         //av_assert0(s->nb_streams == hls->avf->nb_streams);
         for (j = 0; j < vs->nb_streams; j++) {
             AVStream *inner_st;
@@ -2404,23 +2680,17 @@ static int hls_write_header(AVFormatContext *s)
                 continue;
             }
             avpriv_set_pts_info(outer_st, inner_st->pts_wrap_bits, inner_st->time_base.num, inner_st->time_base.den);
+            /* Filter before cutting, so segments hold whole samples. */
+            FFSWAP(struct AVBSFContext *, ffstream(outer_st)->bsfc, ffstream(inner_st)->bsfc);
             if (outer_st->codecpar->codec_id == AV_CODEC_ID_HEVC &&
                 outer_st->codecpar->codec_tag != MKTAG('h','v','c','1') &&
                 outer_st->codecpar->codec_tag != MKTAG('h','e','v','1')) {
                 av_log(s, AV_LOG_WARNING, "Stream HEVC is not hvc1 or hev1, you should use tag:v hvc1 to set it.\n");
             }
-            write_codec_attr(outer_st, vs);
-
-        }
-        /* Update the Codec Attr string for the mapped audio groups */
-        if (vs->has_video && vs->agroup) {
-            for (j = 0; j < hls->nb_varstreams; j++) {
-                VariantStream *vs_agroup = &(hls->var_streams[j]);
-                if (!vs_agroup->has_video && !vs_agroup->has_subtitle &&
-                    vs_agroup->agroup &&
-                    !av_strcasecmp(vs_agroup->agroup, vs->agroup)) {
-                    write_codec_attr(vs_agroup->streams[0], vs);
-                }
+            if (vs->codec_str && needs_codec_str(inner_st)) {
+                ret = ff_check_segment_codec(vs->avf, inner_st);
+                if (ret < 0)
+                    return ret;
             }
         }
     }
@@ -2476,6 +2746,35 @@ static int64_t append_single_file(AVFormatContext *s, VariantStream *vs)
 
     return ret;
 }
+
+static double fmp4_audio_duration(VariantStream *vs,
+                                  double duration, int64_t cut_pts, int last)
+{
+    if (vs->fmp4_audio_only) {
+        int64_t start, end, next_start = AV_NOPTS_VALUE;
+
+        start = vs->fmp4_audio_bounds.start;
+        end = vs->fmp4_audio_bounds.end;
+        vs->fmp4_audio_bounds.start = INT64_MAX;
+        vs->fmp4_audio_bounds.end = INT64_MIN;
+        /* Reuse the preceding cut if an earlier presentation timestamp
+         * within this segment would count part of that interval twice.
+         * At EOF use the end of the stored media as the final boundary. */
+        if (end > start) {
+            vs->fmp4_end_pts = FFMAX(vs->fmp4_end_pts, end);
+            if (last)
+                end = vs->fmp4_end_pts;
+            if (vs->fmp4_start_pts > start && vs->fmp4_start_pts < end)
+                start = vs->fmp4_start_pts;
+            if (cut_pts > start)
+                end = next_start = cut_pts;
+            duration = av_sat_sub64(end, start) * av_q2d(vs->avf->streams[0]->time_base);
+        }
+        vs->fmp4_start_pts = next_start;
+    }
+    return duration;
+}
+
 static int hls_write_packet(AVFormatContext *s, AVPacket *pkt)
 {
     HLSContext *hls = s->priv_data;
@@ -2518,6 +2817,18 @@ static int hls_write_packet(AVFormatContext *s, AVPacket *pkt)
         av_log(s, AV_LOG_ERROR, "Unable to find mapping variant stream\n");
         return AVERROR(ENOMEM);
     }
+
+    if (vs->codec_str && !vs->codec_str[j][0] && needs_codec_str(st)) {
+        ret = ff_make_segment_codec_str(vs->avf, oc->streams[stream_index], pkt, &st->avg_frame_rate,
+                                        vs->codec_str[j], sizeof(vs->codec_str[j]));
+        if (ret < 0)
+            return ret;
+    }
+
+    /* Empty packets can update the MP4 configuration without adding media. */
+    if (hls->segment_type == SEGMENT_TYPE_FMP4 &&
+        st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO && !pkt->size)
+        goto write_packet;
 
     end_pts = hls->recording_time * vs->number;
 
@@ -2572,16 +2883,21 @@ static int hls_write_packet(AVFormatContext *s, AVPacket *pkt)
     }
 
     can_split = can_split && (pkt->pts - vs->end_pts > 0);
+    if (vs->fmp4_audio_only) {
+        const MOVTrack *track = oc->streams[0]->priv_data;
+        can_split = can_split && track->sample_count != vs->fmp4_start_samples;
+    }
     if (vs->packets_written && can_split && (av_rescale_q(pkt->pts, st->time_base, AV_TIME_BASE_Q) - vs->start_pts
                                                           >= end_pts)) {
-        int64_t new_start_pos;
+        int64_t new_start_pos, cut_pts = AV_NOPTS_VALUE;
         int byterange_mode = (hls->flags & HLS_SINGLE_FILE) || (hls->max_seg_size > 0);
         double cur_duration;
 
 #if CONFIG_MP4_MUXER
         if (hls->segment_type == SEGMENT_TYPE_FMP4 && is_ref_pkt &&
             pkt->dts != AV_NOPTS_VALUE)
-            ff_mov_set_fragment_end_hint(oc, stream_index, pkt, st->time_base);
+            ff_mov_set_fragment_end_hint(oc, stream_index, pkt, st->time_base,
+                                         vs->fmp4_audio_only ? &cut_pts : NULL);
 #endif
         av_write_frame(oc, NULL); /* Flush any buffered data */
         new_start_pos = avio_tell(oc->pb);
@@ -2601,13 +2917,14 @@ static int hls_write_packet(AVFormatContext *s, AVPacket *pkt)
         }
 
         if (hls->flags & HLS_SINGLE_FILE) {
-            ret = flush_dynbuf(vs, &range_length);
+            ret = flush_dynbuf(vs, &range_length, 0);
             av_freep(&vs->temp_buffer);
             if (ret < 0) {
                 return ret;
             }
             vs->size = range_length;
-            if (hls->key_info_file || hls->encrypt)
+            if ((hls->key_info_file || hls->encrypt) &&
+                hls->segment_type == SEGMENT_TYPE_MPEGTS)
                 vs->size = append_single_file(s, vs);
         } else {
             if (oc->url[0]) {
@@ -2619,7 +2936,8 @@ static int hls_write_packet(AVFormatContext *s, AVPacket *pkt)
             if ((hls->max_seg_size > 0 && (vs->size + vs->start_pos >= hls->max_seg_size)) || !byterange_mode) {
                 AVDictionary *options = NULL;
                 char *filename = NULL;
-                if (hls->key_info_file || hls->encrypt) {
+                if ((hls->key_info_file || hls->encrypt) &&
+                    hls->segment_type == SEGMENT_TYPE_MPEGTS) {
                     av_dict_set(&options, "encryption_key", vs->key_string, 0);
                     av_dict_set(&options, "encryption_iv", vs->iv_string, 0);
                     filename = av_asprintf("crypto:%s", oc->url);
@@ -2648,8 +2966,9 @@ static int hls_write_packet(AVFormatContext *s, AVPacket *pkt)
                 if (hls->segment_type == SEGMENT_TYPE_FMP4) {
                     write_styp(vs->out);
                 }
-                ret = flush_dynbuf(vs, &range_length);
+                ret = flush_dynbuf(vs, &range_length, 0);
                 if (ret < 0) {
+                    ff_format_io_close(s, &vs->out);
                     av_freep(&filename);
                     av_dict_free(&options);
                     return ret;
@@ -2684,6 +3003,11 @@ static int hls_write_packet(AVFormatContext *s, AVPacket *pkt)
         }
 
         cur_duration = (double)(pkt->pts - vs->end_pts) * st->time_base.num / st->time_base.den;
+        cur_duration = fmp4_audio_duration(vs, cur_duration, cut_pts, 0);
+        if (vs->fmp4_audio_only) {
+            const MOVTrack *track = oc->streams[0]->priv_data;
+            vs->fmp4_start_samples = track->sample_count;
+        }
         ret = hls_append_segment(s, hls, vs, cur_duration, vs->start_pos, vs->size);
         vs->end_pts = pkt->pts;
         vs->duration = 0;
@@ -2714,8 +3038,9 @@ static int hls_write_packet(AVFormatContext *s, AVPacket *pkt)
 
         if (hls->flags & HLS_SINGLE_FILE) {
             vs->start_pos += vs->size;
-            if (hls->key_info_file || hls->encrypt)
-                ret = hls_start(s, vs);
+            if ((hls->key_info_file || hls->encrypt) &&
+                hls->segment_type == SEGMENT_TYPE_MPEGTS)
+                ret = hls_start(s, vs, 0);
             if (hls->segment_type == SEGMENT_TYPE_MPEGTS && oc->oformat->priv_class && oc->priv_data) {
                 av_opt_set(oc->priv_data, "mpegts_flags", "resend_headers", 0);
             }
@@ -2723,7 +3048,7 @@ static int hls_write_packet(AVFormatContext *s, AVPacket *pkt)
             if (vs->size + vs->start_pos >= hls->max_seg_size) {
                 vs->sequence++;
                 sls_flag_file_rename(hls, vs, old_filename);
-                ret = hls_start(s, vs);
+                ret = hls_start(s, vs, 0);
                 vs->start_pos = 0;
                 /* When split segment by byte, the duration is short than hls_time,
                  * so it is not enough one segment duration as hls_time, */
@@ -2733,7 +3058,7 @@ static int hls_write_packet(AVFormatContext *s, AVPacket *pkt)
         } else {
             vs->start_pos = 0;
             sls_flag_file_rename(hls, vs, old_filename);
-            ret = hls_start(s, vs);
+            ret = hls_start(s, vs, 0);
         }
         vs->number++;
         av_freep(&old_filename);
@@ -2744,6 +3069,7 @@ static int hls_write_packet(AVFormatContext *s, AVPacket *pkt)
     }
 
     vs->packets_written++;
+write_packet:
     if (oc->pb) {
         ret = ff_write_chained(oc, stream_index, pkt, s, 0);
         if (hls->ignore_io_errors)
@@ -2762,6 +3088,12 @@ static void hls_deinit(AVFormatContext *s)
     for (i = 0; i < hls->nb_varstreams; i++) {
         vs = &hls->var_streams[i];
 
+        if (hls->segment_type == SEGMENT_TYPE_FMP4 && (hls->encrypt || hls->key_info_file)) {
+            ff_format_io_close(s, &vs->out);
+            if (vs->vtt_avf)
+                ff_format_io_close(s, &vs->vtt_avf->pb);
+        }
+
         av_freep(&vs->basename);
         av_freep(&vs->base_output_dirname);
         av_freep(&vs->fmp4_init_filename);
@@ -2778,6 +3110,7 @@ static void hls_deinit(AVFormatContext *s)
         hls_free_segments(vs->old_segments);
         av_freep(&vs->m3u8_name);
         av_freep(&vs->streams);
+        av_freep(&vs->codec_str);
     }
 
     ff_format_io_close(s, &hls->m3u8_out);
@@ -2798,13 +3131,14 @@ static int hls_write_trailer(struct AVFormatContext *s)
     const char *proto = NULL;
     int use_temp_file = 0;
     int i;
-    int ret = 0;
+    int first_error = 0, ret = 0;
     VariantStream *vs = NULL;
     AVDictionary *options = NULL;
     int range_length, byterange_mode;
 
     for (i = 0; i < hls->nb_varstreams; i++) {
         char *filename = NULL;
+        int child_error = 0;
         vs = &hls->var_streams[i];
         oc = vs->avf;
         vtt_oc = vs->vtt_avf;
@@ -2816,7 +3150,8 @@ static int hls_write_trailer(struct AVFormatContext *s)
         if (!old_filename) {
             return AVERROR(ENOMEM);
         }
-        if (hls->key_info_file || hls->encrypt) {
+        if ((hls->key_info_file || hls->encrypt) &&
+            hls->segment_type == SEGMENT_TYPE_MPEGTS) {
             av_dict_set(&options, "encryption_key", vs->key_string, 0);
             av_dict_set(&options, "encryption_iv", vs->iv_string, 0);
             filename = av_asprintf("crypto:%s", oc->url);
@@ -2829,18 +3164,21 @@ static int hls_write_trailer(struct AVFormatContext *s)
             return AVERROR(ENOMEM);
         }
 
+        ret = av_write_trailer(oc);
+        if (ret < 0)
+            goto child_failed;
         if (hls->segment_type == SEGMENT_TYPE_FMP4 && !vs->init_range_length) {
-            av_write_frame(oc, NULL); /* Flush any buffered data */
-
             ret = hls_write_init_file(s, vs);
             if (ret < 0)
-                goto failed;
+                goto child_failed;
             byterange_mode = (hls->flags & HLS_SINGLE_FILE) || (hls->max_seg_size > 0);
             if (!byterange_mode) {
                 ff_format_io_close(s, &vs->out);
                 hlsenc_io_close(s, &vs->out, vs->base_output_dirname);
             }
         }
+        vs->duration = fmp4_audio_duration(vs, vs->duration + vs->dpp,
+                                          AV_NOPTS_VALUE, 1);
         if (!(hls->flags & HLS_SINGLE_FILE)) {
             set_http_options(s, &options, hls);
             ret = hlsenc_io_open(s, &vs->out, filename, &options);
@@ -2851,7 +3189,7 @@ static int hls_write_trailer(struct AVFormatContext *s)
             if (hls->segment_type == SEGMENT_TYPE_FMP4)
                 write_styp(vs->out);
         }
-        ret = flush_dynbuf(vs, &range_length);
+        ret = flush_dynbuf(vs, &range_length, 1);
         if (ret < 0)
             goto failed;
 
@@ -2871,7 +3209,8 @@ static int hls_write_trailer(struct AVFormatContext *s)
                 av_log(s, AV_LOG_WARNING, "Failed to upload file '%s' at the end.\n", oc->url);
         }
         if (hls->flags & HLS_SINGLE_FILE) {
-            if (hls->key_info_file || hls->encrypt) {
+            if ((hls->key_info_file || hls->encrypt) &&
+                hls->segment_type == SEGMENT_TYPE_MPEGTS) {
                 vs->size = append_single_file(s, vs);
             }
             hlsenc_io_close(s, &vs->out_single_file, vs->basename);
@@ -2880,7 +3219,6 @@ failed:
         av_freep(&vs->temp_buffer);
         av_dict_free(&options);
         av_freep(&filename);
-        av_write_trailer(oc);
         if (oc->url[0]) {
             proto = avio_find_protocol_name(oc->url);
             use_temp_file = proto && !strcmp(proto, "file") && (hls->flags & HLS_TEMP_FILE);
@@ -2897,29 +3235,41 @@ failed:
             }
         }
 
-        /* after av_write_trailer, then duration + 1 duration per packet */
-        hls_append_segment(s, hls, vs, vs->duration + vs->dpp, vs->start_pos, vs->size);
+        hls_append_segment(s, hls, vs, vs->duration, vs->start_pos, vs->size);
 
         sls_flag_file_rename(hls, vs, old_filename);
+        goto finalize_variant;
 
-        if (vtt_oc) {
-            if (vtt_oc->pb)
-                av_write_trailer(vtt_oc);
-            vs->size = avio_tell(vs->vtt_avf->pb) - vs->start_pos;
+child_failed:
+        /* Return the first child error after finalizing the remaining variants. */
+        child_error = 1;
+        if (!first_error)
+            first_error = ret;
+        ff_format_io_close(s, &vs->out);
+        ff_format_io_close(s, &vs->out_single_file);
+        av_freep(&filename);
+        av_dict_free(&options);
+
+finalize_variant:
+        if (vtt_oc && vtt_oc->pb) {
+            av_write_trailer(vtt_oc);
+            vs->size = avio_tell(vtt_oc->pb) - vs->start_pos;
             ff_format_io_close(s, &vtt_oc->pb);
         }
-        ret = hls_window(s, 1, vs);
-        if (ret < 0) {
-            av_log(s, AV_LOG_WARNING, "upload playlist failed, will retry with a new http session.\n");
-            ff_format_io_close(s, &vs->out);
-            hls_window(s, 1, vs);
+        if (!child_error || vs->segments) {
+            ret = hls_window(s, 1, vs);
+            if (ret < 0) {
+                av_log(s, AV_LOG_WARNING, "upload playlist failed, will retry with a new http session.\n");
+                ff_format_io_close(s, &vs->out);
+                hls_window(s, 1, vs);
+            }
         }
         ffio_free_dyn_buf(&oc->pb);
 
         av_free(old_filename);
     }
 
-    return 0;
+    return first_error;
 }
 
 
@@ -2929,6 +3279,8 @@ static int hls_init(AVFormatContext *s)
     int i = 0;
     int j = 0;
     HLSContext *hls = s->priv_data;
+    int encrypted_fmp4 = hls->segment_type == SEGMENT_TYPE_FMP4 &&
+                         (hls->encrypt || hls->key_info_file);
     const char *pattern;
     VariantStream *vs = NULL;
     const char *vtt_pattern = hls->flags & HLS_SINGLE_FILE ? ".vtt" : "%d.vtt";
@@ -2942,6 +3294,12 @@ static int hls_init(AVFormatContext *s)
         pattern = hls->segment_type == SEGMENT_TYPE_FMP4 ? "%d.m4s" : "%d.ts";
         if (hls->flags & HLS_SINGLE_FILE)
             pattern += 2;
+    }
+
+    if (hls->segment_type == SEGMENT_TYPE_FMP4 &&
+        (hls->flags & HLS_SINGLE_FILE) && hls->resend_init_file) {
+        av_log(s, AV_LOG_WARNING, "Ignoring hls_fmp4_init_resend for single-file fMP4 output\n");
+        hls->resend_init_file = 0;
     }
 
     hls->has_default_key = 0;
@@ -3018,6 +3376,43 @@ static int hls_init(AVFormatContext *s)
                "enabled together. Disabling 'independent_segments' flag\n");
     }
 
+    if ((hls->encryption_key || hls->encryption_kid) &&
+        hls->segment_type != SEGMENT_TYPE_FMP4) {
+        av_log(s, AV_LOG_ERROR, "encryption_key and encryption_kid are only valid for fmp4 segments\n");
+        return AVERROR(EINVAL);
+    }
+
+    if ((hls->encryption_key || hls->encryption_kid) &&
+        !hls->encrypt && !hls->key_info_file) {
+        av_log(s, AV_LOG_ERROR, "encryption_key and encryption_kid require -hls_enc or -hls_key_info_file\n");
+        return AVERROR(EINVAL);
+    }
+
+    if (encrypted_fmp4) {
+        uint8_t kid[KEYSIZE];
+
+        if (hls->flags & (HLS_PERIODIC_REKEY | HLS_APPEND_LIST)) {
+            av_log(s, AV_LOG_ERROR, "SAMPLE-AES fMP4 does not support periodic_rekey or append_list\n");
+            return AVERROR_PATCHWELCOME;
+        }
+        if (hls->encryption_key && hls->encryption_key_len != KEYSIZE) {
+            av_log(s, AV_LOG_ERROR, "encryption_key must be %d bytes\n", KEYSIZE);
+            return AVERROR(EINVAL);
+        }
+        if (hls->encryption_kid) {
+            if (hls->encryption_kid_len != KEYSIZE) {
+                av_log(s, AV_LOG_ERROR, "encryption_kid must be %d bytes\n", KEYSIZE);
+                return AVERROR(EINVAL);
+            }
+            memcpy(kid, hls->encryption_kid, sizeof(kid));
+        } else {
+            ret = av_random_bytes(kid, sizeof(kid));
+            if (ret < 0)
+                return ret;
+        }
+        ff_data_to_hex(hls->kid_string, kid, sizeof(kid), 0);
+    }
+
     for (i = 0; i < hls->nb_varstreams; i++) {
         vs = &hls->var_streams[i];
 
@@ -3025,9 +3420,17 @@ static int hls_init(AVFormatContext *s)
         if (ret < 0)
             return ret;
 
+        if (hls->master_pl_name) {
+            vs->codec_str = av_calloc(vs->nb_streams, sizeof(*vs->codec_str));
+            if (!vs->codec_str)
+                return AVERROR(ENOMEM);
+        }
+
         vs->sequence  = hls->start_sequence;
         vs->start_pts = AV_NOPTS_VALUE;
         vs->end_pts   = AV_NOPTS_VALUE;
+        vs->fmp4_start_pts = AV_NOPTS_VALUE;
+        vs->fmp4_end_pts = AV_NOPTS_VALUE;
         vs->current_segment_final_filename_fmt[0] = '\0';
         vs->initial_prog_date_time = initial_program_date_time;
 
@@ -3060,16 +3463,9 @@ static int hls_init(AVFormatContext *s)
             if (ret < 0)
                 return ret;
         } else {
-            char *p = strrchr(vs->m3u8_name, '.');
-            if (p)
-                *p = '\0';
-
-            vs->basename = av_asprintf("%s%s", vs->m3u8_name, pattern);
-            if (!vs->basename)
-                return AVERROR(ENOMEM);
-
-            if (p)
-                *p = '.';
+            ret = hls_append_segment_pattern(vs->m3u8_name, pattern, &vs->basename);
+            if (ret < 0)
+                return ret;
         }
 
         if (hls->segment_type == SEGMENT_TYPE_FMP4) {
@@ -3133,25 +3529,49 @@ static int hls_init(AVFormatContext *s)
             EXTERN const FFOutputFormat ff_webvtt_muxer;
             vs->vtt_oformat = &ff_webvtt_muxer.p;
 
-            char *p = strrchr(vs->m3u8_name, '.');
-            if (p)
-                *p = '\0';
-
-            vs->vtt_basename = av_asprintf("%s%s", vs->m3u8_name, vtt_pattern);
-            if (!vs->vtt_basename)
-                return AVERROR(ENOMEM);
+            ret = hls_append_segment_pattern(vs->m3u8_name, vtt_pattern,
+                                              &vs->vtt_basename);
+            if (ret < 0)
+                return ret;
 
             if (hls->subtitle_filename) {
                 ret = format_name(hls->subtitle_filename, &vs->vtt_m3u8_name, i, vs->varname);
                 if (ret < 0)
                     return ret;
             } else {
-                vs->vtt_m3u8_name = av_asprintf("%s_vtt.m3u8", vs->m3u8_name);
-                if (!vs->vtt_m3u8_name)
-                    return AVERROR(ENOMEM);
+                ret = hls_append_segment_pattern(vs->m3u8_name, "_vtt.m3u8",
+                                                 &vs->vtt_m3u8_name);
+                if (ret < 0)
+                    return ret;
             }
-            if (p)
-                *p = '.';
+        }
+
+        if (encrypted_fmp4) {
+            if (hls->key_info_file) {
+                if (!i) {
+                    if (hls->encrypt)
+                        av_log(s, AV_LOG_WARNING, "Cannot use both -hls_key_info_file and -hls_enc,"
+                               " ignoring -hls_enc\n");
+                    ret = hls_encryption_start(s, vs);
+                    if (ret < 0)
+                        return ret;
+                } else {
+                    const VariantStream *first = &hls->var_streams[0];
+
+                    av_strlcpy(vs->key_uri, first->key_uri, sizeof(vs->key_uri));
+                    av_strlcpy(vs->key_string, first->key_string, sizeof(vs->key_string));
+                }
+            } else {
+                if (!hls->encrypt_started) {
+                    ret = do_encrypt(s, vs);
+                    if (ret < 0)
+                        return ret;
+                    hls->encrypt_started = 1;
+                }
+                av_strlcpy(vs->key_uri, hls->key_uri, sizeof(vs->key_uri));
+                av_strlcpy(vs->key_string, hls->key_string, sizeof(vs->key_string));
+            }
+            vs->encrypt_started = 1;
         }
 
         if ((ret = hls_mux_init(s, vs)) < 0)
@@ -3168,7 +3588,7 @@ static int hls_init(AVFormatContext *s)
             }
         }
 
-        if ((ret = hls_start(s, vs)) < 0)
+        if ((ret = hls_start(s, vs, encrypted_fmp4)) < 0)
             return ret;
         vs->number++;
     }
@@ -3191,10 +3611,13 @@ static const AVOption options[] = {
     {"hls_segment_options","set segments files format options of hls", OFFSET(format_options), AV_OPT_TYPE_DICT, {.str = NULL},  0, 0,    E},
     {"hls_segment_size", "maximum size per segment file, (in bytes)",  OFFSET(max_seg_size),    AV_OPT_TYPE_INT,    {.i64 = 0},               0,       INT_MAX,   E},
     {"hls_key_info_file",    "file with key URI and key file path", OFFSET(key_info_file),      AV_OPT_TYPE_STRING, {.str = NULL},            0,       0,         E},
-    {"hls_enc",    "enable AES128 encryption support", OFFSET(encrypt),      AV_OPT_TYPE_BOOL, {.i64 = 0},            0,       1,         E},
+    {"hls_enc",    "enable AES-128 for MPEG-TS or SAMPLE-AES for fMP4", OFFSET(encrypt),      AV_OPT_TYPE_BOOL, {.i64 = 0},            0,       1,         E},
     {"hls_enc_key",    "hex-coded 16 byte key to encrypt the segments", OFFSET(key),      AV_OPT_TYPE_STRING, .flags = E},
+    {"hls_enc_key_uri",    "URI to print in the playlist", OFFSET(key_uri_string),      AV_OPT_TYPE_STRING, {.str = NULL},            0,       0,         E},
     {"hls_enc_key_url",    "url to access the key to decrypt the segments", OFFSET(key_url),      AV_OPT_TYPE_STRING, {.str = NULL},            0,       0,         E},
     {"hls_enc_iv",    "hex-coded 16 byte initialization vector", OFFSET(iv),      AV_OPT_TYPE_STRING, .flags = E},
+    {"encryption_key",    "the media encryption key (hex)", OFFSET(encryption_key),      AV_OPT_TYPE_BINARY, .flags = E},
+    {"encryption_kid",    "the media encryption key identifier (hex)", OFFSET(encryption_kid),      AV_OPT_TYPE_BINARY, .flags = E},
     {"hls_subtitle_path",     "set path of hls subtitles", OFFSET(subtitle_filename), AV_OPT_TYPE_STRING, {.str = NULL},  0, 0,    E},
     {"hls_segment_type",     "set hls segment files type", OFFSET(segment_type), AV_OPT_TYPE_INT, {.i64 = SEGMENT_TYPE_MPEGTS }, 0, SEGMENT_TYPE_FMP4, E, .unit = "segment_type"},
     {"mpegts",   "make segment file to mpegts files in m3u8", 0, AV_OPT_TYPE_CONST, {.i64 = SEGMENT_TYPE_MPEGTS }, 0, UINT_MAX,   E, .unit = "segment_type"},

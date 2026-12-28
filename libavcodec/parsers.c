@@ -24,6 +24,7 @@
 extern const FFCodecParser ff_aac_parser;
 extern const FFCodecParser ff_aac_latm_parser;
 extern const FFCodecParser ff_ac3_parser;
+extern const FFCodecParser ff_ac4_parser;
 extern const FFCodecParser ff_adx_parser;
 extern const FFCodecParser ff_ahx_parser;
 extern const FFCodecParser ff_amr_parser;
@@ -41,6 +42,7 @@ extern const FFCodecParser ff_dnxhd_parser;
 extern const FFCodecParser ff_dnxuc_parser;
 extern const FFCodecParser ff_dolby_e_parser;
 extern const FFCodecParser ff_dpx_parser;
+extern const FFCodecParser ff_dra_parser;
 extern const FFCodecParser ff_dvaudio_parser;
 extern const FFCodecParser ff_dvbsub_parser;
 extern const FFCodecParser ff_dvdsub_parser;

@@ -192,32 +192,150 @@ void ff_convert_matrix(MPVEncContext *const s, int (*qmat)[64],
     }
 }
 
+/* Largest lambda that rounds toward the finer code at this boundary. */
+static unsigned nonlinear_qscale_boundary(int code)
+{
+    return ((ff_mpeg2_non_linear_qscale[code] +
+             ff_mpeg2_non_linear_qscale[code + 1]) << (FF_LAMBDA_SHIFT + 5)) / 139;
+}
+
+static int lambda_to_qscale(const MPVEncContext *s, unsigned lambda, int qmax)
+{
+    int qmin = s->c.avctx->qmin;
+
+    if (s->c.q_scale_type) {
+        while (qmin < qmax && lambda > nonlinear_qscale_boundary(qmin))
+            qmin++;
+        return qmin;
+    }
+
+    return av_clip((lambda * 139 + FF_LAMBDA_SCALE * 64) >>
+                   (FF_LAMBDA_SHIFT + 7), qmin, qmax);
+}
+
+static int qscale_to_lambda(const MPVEncContext *s, int qscale)
+{
+    if (s->c.q_scale_type)
+        return ff_mpeg2_non_linear_qscale[qscale] * FF_QP2LAMBDA / 2;
+
+    /* Direct API assignments can exceed the qmax option range. */
+    return FFMIN(qscale, 1024) * FF_QP2LAMBDA;
+}
+
+static int qscale_max(const MPVEncContext *s)
+{
+    /* JPEG folds the quantizer into its tables. */
+    return s->c.out_format == FMT_MJPEG ? s->c.avctx->qmax : FFMIN(s->c.avctx->qmax, 31);
+}
+
+static inline int vbv_qscale_max(const MPVMainEncContext *m)
+{
+    const int qmax = qscale_max(&m->s);
+
+    /* JPEG matrix scaling can use quantizers above 31. */
+    return m->vbv_ignore_qmax ? FFMAX(31, qmax) : qmax;
+}
+
+static int vbv_relax_nonlinear_qmax(const MPVMainEncContext *m)
+{
+    const MPVEncContext *s = &m->s;
+
+    if (!s->c.q_scale_type || m->vbv_ignore_qmax)
+        return 0;
+
+    const unsigned boundary = nonlinear_qscale_boundary(s->c.avctx->qmax);
+    if (!s->adaptive_quant)
+        return s->lambda > boundary;
+
+    /* With QP RD, only the first MB seeds the picture quantizer. */
+    const int mb_count = s->mpv_flags & FF_MPV_FLAG_QP_RD ? 1 : s->c.mb_num;
+    for (int i = 0; i < mb_count; i++)
+        if ((unsigned)s->lambda_table[s->c.mb_index2xy[i]] > boundary)
+            return 1;
+    return 0;
+}
+
+static int vbv_intra_code_only(const MPVEncContext *s)
+{
+    /* Frame skipping compares against the previous macroblock lambda, not its code. */
+    return s->c.q_scale_type && s->adaptive_quant && !s->parent->frame_skip_factor &&
+           s->c.pict_type == AV_PICTURE_TYPE_I &&
+           s->c.avctx->mb_decision == FF_MB_DECISION_SIMPLE &&
+           !s->c.avctx->trellis && !s->quantizer_noise_shaping;
+}
+
+static int vbv_lambda_limit(const MPVMainEncContext *m)
+{
+    int qmin, qmax = 0;
+
+    if (!m->s.c.q_scale_type)
+        return m->lmax;
+    if (!m->fixed_qscale)
+        ff_rate_control_get_qminmax(&qmin, &qmax, m, m->s.c.pict_type);
+    return FFMIN(FFMAX(m->lmax, qmax), FF_LAMBDA_MAX);
+}
+
+static int vbv_can_raise_lambda(const MPVMainEncContext *m, int limit)
+{
+    const MPVEncContext *s = &m->s;
+
+    if (!s->c.q_scale_type || !s->adaptive_quant)
+        return s->lambda < limit;
+
+    if (vbv_intra_code_only(s)) {
+        int code = lambda_to_qscale(s, limit, 31);
+        if (code == s->c.avctx->qmin)
+            return 0;
+
+        /* Only a coarser code can change this encode. */
+        limit = nonlinear_qscale_boundary(code - 1) + 1;
+    }
+
+    /* The last encoded macroblock's lambda does not represent the picture. */
+    for (int i = 0; i < s->c.mb_num; i++)
+        if (s->lambda_table[s->c.mb_index2xy[i]] < limit)
+            return 1;
+    return 0;
+}
+
+static int vbv_next_lambda(int lambda, int min_step, int qscale, int next_qscale)
+{
+    return av_clipl_int32(FFMAX((int64_t)lambda + min_step,
+                               (int64_t)lambda * next_qscale / qscale));
+}
+
+static void vbv_raise_mb_lambdas(MPVMainEncContext *m, int limit, int min_step,
+                                 int qscale, int next_qscale)
+{
+    MPVEncContext *s = &m->s;
+    const int code_only = vbv_intra_code_only(s);
+    int code_changed;
+
+    do {
+        code_changed = !code_only;
+        for (int i = 0; i < s->c.mb_num; i++) {
+            int *lambda = &s->lambda_table[s->c.mb_index2xy[i]];
+            int next = vbv_next_lambda(*lambda, min_step, qscale, next_qscale);
+            if (s->c.q_scale_type)
+                next = FFMIN(next, FFMAX(*lambda, limit));
+            if (!code_changed && lambda_to_qscale(s, next, 31) !=
+                                 lambda_to_qscale(s, *lambda, 31))
+                code_changed = 1;
+            *lambda = next;
+        }
+        if (!code_changed) {
+            /* Advance the same retry step without re-encoding this picture. */
+            m->next_lambda = FFMIN(limit, vbv_next_lambda(m->next_lambda, min_step,
+                                                        qscale, next_qscale));
+        }
+    } while (!code_changed);
+}
+
 static inline void update_qscale(MPVMainEncContext *const m)
 {
     MPVEncContext *const s = &m->s;
 
-    if (s->c.q_scale_type == 1 && 0) {
-        int i;
-        int bestdiff=INT_MAX;
-        int best = 1;
-
-        for (i = 0 ; i<FF_ARRAY_ELEMS(ff_mpeg2_non_linear_qscale); i++) {
-            int diff = FFABS((ff_mpeg2_non_linear_qscale[i]<<(FF_LAMBDA_SHIFT + 6)) - (int)s->lambda * 139);
-            if (ff_mpeg2_non_linear_qscale[i] < s->c.avctx->qmin ||
-                (ff_mpeg2_non_linear_qscale[i] > s->c.avctx->qmax && !m->vbv_ignore_qmax))
-                continue;
-            if (diff < bestdiff) {
-                bestdiff = diff;
-                best = i;
-            }
-        }
-        s->c.qscale = best;
-    } else {
-        s->c.qscale = (s->lambda * 139 + FF_LAMBDA_SCALE * 64) >>
-                    (FF_LAMBDA_SHIFT + 7);
-        s->c.qscale = av_clip(s->c.qscale, s->c.avctx->qmin, m->vbv_ignore_qmax ? 31 : s->c.avctx->qmax);
-    }
-
+    s->c.qscale = lambda_to_qscale(s, s->lambda, vbv_qscale_max(m));
     s->lambda2 = (s->lambda * s->lambda + FF_LAMBDA_SCALE / 2) >>
                  FF_LAMBDA_SHIFT;
 }
@@ -238,15 +356,13 @@ void ff_write_quant_matrix(PutBitContext *pb, uint16_t *matrix)
 /**
  * init s->c.cur_pic.qscale_table from s->lambda_table
  */
-static void init_qscale_tab(MPVEncContext *const s)
+static void init_qscale_tab(MPVEncContext *const s, int qmax)
 {
     int8_t *const qscale_table = s->c.cur_pic.qscale_table;
 
     for (int i = 0; i < s->c.mb_num; i++) {
         unsigned int lam = s->lambda_table[s->c.mb_index2xy[i]];
-        int qp = (lam * 139 + FF_LAMBDA_SCALE * 64) >> (FF_LAMBDA_SHIFT + 7);
-        qscale_table[s->c.mb_index2xy[i]] = av_clip(qp, s->c.avctx->qmin,
-                                                  s->c.avctx->qmax);
+        qscale_table[s->c.mb_index2xy[i]] = lambda_to_qscale(s, lam, qmax);
     }
 }
 
@@ -264,6 +380,10 @@ static void update_duplicate_context_after_me(MPVEncContext *const dst,
     COPY(c.progressive_frame);    // FIXME don't set in encode_header
     COPY(partitioned_frame);      // FIXME don't set in encode_header
 #undef COPY
+    /* MJPEG sets its matrices per frame. */
+    memcpy(dst->c.intra_matrix, src->c.intra_matrix, sizeof(dst->c.intra_matrix));
+    memcpy(dst->c.chroma_intra_matrix, src->c.chroma_intra_matrix,
+           sizeof(dst->c.chroma_intra_matrix));
 }
 
 static av_cold void mpv_encode_init_static(void)
@@ -307,6 +427,22 @@ av_cold void ff_dct_encode_init(MPVEncContext *const s)
         s->dct_quantize  = dct_quantize_trellis_c;
 }
 
+/* JPEG dequantization: the matrices include qscale. */
+static void dct_unquantize_mjpeg_intra_c(const MPVContext *s,
+                                         int16_t *block, int n, int qscale)
+{
+    const uint16_t *quant_matrix = n < 4 ? s->intra_matrix : s->chroma_intra_matrix;
+    const int nCoeffs = s->block_last_index[n];
+    const int dc_scale = n < 4 ? s->y_dc_scale : s->c_dc_scale;
+
+    /* The DC predictor starts at 1024 / dc_scale, the decoder's at 1024. */
+    block[0] = block[0] * dc_scale + 1024 % dc_scale;
+    for (int i = 1; i <= nCoeffs; i++) {
+        const int j = s->intra_scantable.permutated[i];
+        block[j] *= quant_matrix[j];
+    }
+}
+
 static av_cold void init_unquantize(MPVEncContext *const s2, AVCodecContext *avctx)
 {
     MpegEncContext *const s = &s2->c;
@@ -315,7 +451,9 @@ static av_cold void init_unquantize(MPVEncContext *const s2, AVCodecContext *avc
     ff_mpv_unquantize_init(&unquant_dsp_ctx,
                            avctx->flags & AV_CODEC_FLAG_BITEXACT, s->q_scale_type);
 
-    if (s2->mpeg_quant || s->codec_id == AV_CODEC_ID_MPEG2VIDEO) {
+    if (s->out_format == FMT_MJPEG) {
+        s->dct_unquantize_intra = dct_unquantize_mjpeg_intra_c;
+    } else if (s2->mpeg_quant || s->codec_id == AV_CODEC_ID_MPEG2VIDEO) {
         s->dct_unquantize_intra = unquant_dsp_ctx.dct_unquantize_mpeg2_intra;
         s->dct_unquantize_inter = unquant_dsp_ctx.dct_unquantize_mpeg2_inter;
     } else if (s->out_format == FMT_H263 || s->out_format == FMT_H261) {
@@ -628,6 +766,12 @@ av_cold int ff_mpv_encode_init(AVCodecContext *avctx)
                          m->border_masking ||
                          (s->mpv_flags & FF_MPV_FLAG_QP_RD)) &&
                         !m->fixed_qscale;
+
+    if (s->c.codec_id == AV_CODEC_ID_SPEEDHQ &&
+        (s->adaptive_quant || (s->mpv_flags & FF_MPV_FLAG_QP_RD))) {
+        av_log(avctx, AV_LOG_ERROR, "SpeedHQ does not support macroblock quantization\n");
+        return AVERROR(EINVAL);
+    }
 
     s->loop_filter = !!(avctx->flags & AV_CODEC_FLAG_LOOP_FILTER);
 
@@ -1001,6 +1145,24 @@ av_cold int ff_mpv_encode_init(AVCodecContext *avctx)
         s->frame_reconstruction_bitfield = 0;
     }
 
+    if (avctx->qmin > qscale_max(s)) {
+        av_log(avctx, AV_LOG_ERROR, "qmin exceeds the encoder's maximum quantizer code\n");
+        return AVERROR(EINVAL);
+    }
+    if (m->lmin < 0)
+        m->lmin = qscale_to_lambda(s, avctx->qmin);
+    if (m->lmax < 0) {
+        /* VBV retries can exceed qmax. */
+        int qmax = avctx->rc_buffer_size ? 31 : qscale_max(s);
+        m->lmax = FFMAX(FFMIN(m->lmin, FF_LAMBDA_MAX), qscale_to_lambda(s, qmax));
+    }
+    if (!s->c.q_scale_type) {
+        if (!avctx->mb_lmin)
+            avctx->mb_lmin = 2 * FF_QP2LAMBDA;
+        if (!avctx->mb_lmax)
+            avctx->mb_lmax = 31 * FF_QP2LAMBDA;
+    }
+
     if (m->lmin > m->lmax) {
         av_log(avctx, AV_LOG_WARNING, "Clipping lmin value to %d\n", m->lmax);
         m->lmin = m->lmax;
@@ -1128,6 +1290,8 @@ av_cold int ff_mpv_encode_end(AVCodecContext *avctx)
 static inline void put_dct(MPVEncContext *const s,
                            int16_t *block, int i, uint8_t *dest, int line_size, int qscale)
 {
+    if (s->skipdct & (1U << i))
+        return;
     s->c.dct_unquantize_intra(&s->c, block, i, qscale);
     s->c.idsp.idct_put(dest, line_size, block);
 }
@@ -1142,6 +1306,13 @@ static inline void add_dequant_dct(MPVEncContext *const s,
     }
 }
 
+static inline int chroma_block_offset(int pair, int chroma_x_shift, int row_offset)
+{
+    if (chroma_x_shift)
+        return pair * row_offset;
+    return (pair >> 1) * row_offset + (pair & 1) * 8;
+}
+
 /**
  * Performs dequantization and IDCT (if necessary)
  */
@@ -1151,6 +1322,8 @@ static void mpv_reconstruct_mb(MPVEncContext *const s, int16_t block[12][64])
        /* print DCT coefficients */
        av_log(s->c.avctx, AV_LOG_DEBUG, "DCT coeffs of MB at %dx%d:\n", s->c.mb_x, s->c.mb_y);
        for (int i = 0; i < 6; i++) {
+           if (s->c.mb_intra && (s->skipdct & (1U << i)))
+               continue;
            for (int j = 0; j < 64; j++) {
                av_log(s->c.avctx, AV_LOG_DEBUG, "%5d",
                       block[i][s->c.idsp.idct_permutation[j]]);
@@ -1176,18 +1349,16 @@ static void mpv_reconstruct_mb(MPVEncContext *const s, int16_t block[12][64])
             add_dequant_dct(s, block[2], 2, dest_y + dct_offset             , dct_linesize, s->c.qscale);
             add_dequant_dct(s, block[3], 3, dest_y + dct_offset + block_size, dct_linesize, s->c.qscale);
 
-            if (!CONFIG_GRAY || !(s->c.avctx->flags & AV_CODEC_FLAG_GRAY)) {
-                if (s->c.chroma_y_shift) {
-                    add_dequant_dct(s, block[4], 4, dest_cb, uvlinesize, s->c.chroma_qscale);
-                    add_dequant_dct(s, block[5], 5, dest_cr, uvlinesize, s->c.chroma_qscale);
-                } else {
-                    dct_linesize >>= 1;
-                    dct_offset   >>= 1;
-                    add_dequant_dct(s, block[4], 4, dest_cb,              dct_linesize, s->c.chroma_qscale);
-                    add_dequant_dct(s, block[5], 5, dest_cr,              dct_linesize, s->c.chroma_qscale);
-                    add_dequant_dct(s, block[6], 6, dest_cb + dct_offset, dct_linesize, s->c.chroma_qscale);
-                    add_dequant_dct(s, block[7], 7, dest_cr + dct_offset, dct_linesize, s->c.chroma_qscale);
-                }
+            if (s->c.chroma_y_shift) {
+                add_dequant_dct(s, block[4], 4, dest_cb, uvlinesize, s->c.chroma_qscale);
+                add_dequant_dct(s, block[5], 5, dest_cr, uvlinesize, s->c.chroma_qscale);
+            } else {
+                dct_linesize >>= 1;
+                dct_offset   >>= 1;
+                add_dequant_dct(s, block[4], 4, dest_cb,              dct_linesize, s->c.chroma_qscale);
+                add_dequant_dct(s, block[5], 5, dest_cr,              dct_linesize, s->c.chroma_qscale);
+                add_dequant_dct(s, block[6], 6, dest_cb + dct_offset, dct_linesize, s->c.chroma_qscale);
+                add_dequant_dct(s, block[7], 7, dest_cr + dct_offset, dct_linesize, s->c.chroma_qscale);
             }
         } else {
             /* dct only in intra block */
@@ -1196,29 +1367,26 @@ static void mpv_reconstruct_mb(MPVEncContext *const s, int16_t block[12][64])
             put_dct(s, block[2], 2, dest_y + dct_offset             , dct_linesize, s->c.qscale);
             put_dct(s, block[3], 3, dest_y + dct_offset + block_size, dct_linesize, s->c.qscale);
 
-            if (!CONFIG_GRAY || !(s->c.avctx->flags & AV_CODEC_FLAG_GRAY)) {
-                if (s->c.chroma_y_shift) {
-                    put_dct(s, block[4], 4, dest_cb, uvlinesize, s->c.chroma_qscale);
-                    put_dct(s, block[5], 5, dest_cr, uvlinesize, s->c.chroma_qscale);
-                } else if (!s->c.chroma_x_shift) {
-                    const int uv_dct_linesize = uvlinesize << s->c.interlaced_dct;
-                    const int uv_dct_offset   = s->c.interlaced_dct ? uvlinesize : uvlinesize * block_size;
-                    put_dct(s, block[ 4],  4, dest_cb,                              uv_dct_linesize, s->c.chroma_qscale);
-                    put_dct(s, block[ 5],  5, dest_cr,                              uv_dct_linesize, s->c.chroma_qscale);
-                    put_dct(s, block[ 6],  6, dest_cb + block_size,                 uv_dct_linesize, s->c.chroma_qscale);
-                    put_dct(s, block[ 7],  7, dest_cr + block_size,                 uv_dct_linesize, s->c.chroma_qscale);
-                    put_dct(s, block[ 8],  8, dest_cb + uv_dct_offset,              uv_dct_linesize, s->c.chroma_qscale);
-                    put_dct(s, block[ 9],  9, dest_cr + uv_dct_offset,              uv_dct_linesize, s->c.chroma_qscale);
-                    put_dct(s, block[10], 10, dest_cb + uv_dct_offset + block_size, uv_dct_linesize, s->c.chroma_qscale);
-                    put_dct(s, block[11], 11, dest_cr + uv_dct_offset + block_size, uv_dct_linesize, s->c.chroma_qscale);
-                } else {
-                    dct_offset   >>= 1;
-                    dct_linesize >>= 1;
-                    put_dct(s, block[4], 4, dest_cb,              dct_linesize, s->c.chroma_qscale);
-                    put_dct(s, block[5], 5, dest_cr,              dct_linesize, s->c.chroma_qscale);
-                    put_dct(s, block[6], 6, dest_cb + dct_offset, dct_linesize, s->c.chroma_qscale);
-                    put_dct(s, block[7], 7, dest_cr + dct_offset, dct_linesize, s->c.chroma_qscale);
+            if (s->c.chroma_y_shift) {
+                put_dct(s, block[4], 4, dest_cb, uvlinesize, s->c.chroma_qscale);
+                put_dct(s, block[5], 5, dest_cr, uvlinesize, s->c.chroma_qscale);
+            } else if (s->mjpeg_ctx || !s->c.chroma_x_shift) {
+                const int uv_dct_linesize = uvlinesize << s->c.interlaced_dct;
+                const int uv_dct_offset   = s->c.interlaced_dct ? uvlinesize : uvlinesize * block_size;
+                for (int i = 0; i < (4 >> s->c.chroma_x_shift); i++) {
+                    int offset = chroma_block_offset(i, s->c.chroma_x_shift, uv_dct_offset);
+                    put_dct(s, block[4 + 2 * i], 4 + 2 * i, dest_cb + offset,
+                            uv_dct_linesize, s->c.chroma_qscale);
+                    put_dct(s, block[5 + 2 * i], 5 + 2 * i, dest_cr + offset,
+                            uv_dct_linesize, s->c.chroma_qscale);
                 }
+            } else {
+                dct_offset   >>= 1;
+                dct_linesize >>= 1;
+                put_dct(s, block[4], 4, dest_cb,              dct_linesize, s->c.chroma_qscale);
+                put_dct(s, block[5], 5, dest_cr,              dct_linesize, s->c.chroma_qscale);
+                put_dct(s, block[6], 6, dest_cb + dct_offset, dct_linesize, s->c.chroma_qscale);
+                put_dct(s, block[7], 7, dest_cr + dct_offset, dct_linesize, s->c.chroma_qscale);
             }
         }
     }
@@ -1352,7 +1520,7 @@ static int load_input_picture(MPVMainEncContext *const m, const AVFrame *pic_arg
             pic_arg->linesize[1] != s->c.uvlinesize ||
             pic_arg->linesize[2] != s->c.uvlinesize)
             direct = 0;
-        if ((s->c.width & 15) || (s->c.height & 15))
+        if ((s->c.width & 15) || s->c.height != 16 * s->c.mb_height)
             direct = 0;
         if (((intptr_t)(pic_arg->data[0])) & (STRIDE_ALIGN-1))
             direct = 0;
@@ -1405,7 +1573,7 @@ static int load_input_picture(MPVMainEncContext *const m, const AVFrame *pic_arg
                         src += src_stride;
                     }
                 }
-                if ((s->c.width & 15) || (s->c.height & (vpad-1))) {
+                if ((s->c.width & 15) || s->c.height != 16 * s->c.mb_height) {
                     s->mpvencdsp.draw_edges(dst, dst_stride,
                                             w, h,
                                             16 >> h_shift,
@@ -1547,12 +1715,14 @@ static int estimate_best_b_count(MPVMainEncContext *const m)
                                        m->tmp_frames[i]->linesize[1],
                                        pre_input->data[1],
                                        pre_input->linesize[1],
-                                       width >> 1, height >> 1);
+                                       AV_CEIL_RSHIFT(width,  1),
+                                       AV_CEIL_RSHIFT(height, 1));
             s->mpvencdsp.shrink[scale](m->tmp_frames[i]->data[2],
                                        m->tmp_frames[i]->linesize[2],
                                        pre_input->data[2],
                                        pre_input->linesize[2],
-                                       width >> 1, height >> 1);
+                                       AV_CEIL_RSHIFT(width,  1),
+                                       AV_CEIL_RSHIFT(height, 1));
         }
     }
 
@@ -1572,7 +1742,9 @@ static int estimate_best_b_count(MPVMainEncContext *const m)
         c->width        = width;
         c->height       = height;
         c->flags        = AV_CODEC_FLAG_QSCALE | AV_CODEC_FLAG_PSNR;
-        c->flags       |= s->c.avctx->flags & AV_CODEC_FLAG_QPEL;
+        c->flags       |= s->c.avctx->flags & (AV_CODEC_FLAG_QPEL |
+                                                AV_CODEC_FLAG_BITEXACT);
+        c->dct_algo     = s->c.avctx->dct_algo;
         c->mb_decision  = s->c.avctx->mb_decision;
         c->me_cmp       = s->c.avctx->me_cmp;
         c->mb_cmp       = s->c.avctx->mb_cmp;
@@ -1597,8 +1769,9 @@ static int estimate_best_b_count(MPVMainEncContext *const m)
 
         //rd += (out_size * lambda2) >> FF_LAMBDA_SHIFT;
 
-        for (int i = 0; i < m->max_b_frames + 1; i++) {
-            int is_p = i % (j + 1) == j || i == m->max_b_frames;
+        for (int i = 0; i < m->max_b_frames + 1 && m->input_picture[i]; i++) {
+            int is_p = i % (j + 1) == j || i == m->max_b_frames ||
+                       !m->input_picture[i + 1];
 
             m->tmp_frames[i + 1]->pict_type = is_p ?
                                      AV_PICTURE_TYPE_P : AV_PICTURE_TYPE_B;
@@ -1807,9 +1980,11 @@ static int select_input_picture(MPVMainEncContext *const m)
         m->reordered_input_picture[0]->reference =
            m->reordered_input_picture[0]->f->pict_type != AV_PICTURE_TYPE_B;
 
-        if (m->reordered_input_picture[0]->shared || s->c.avctx->rc_buffer_size) {
-            // input is a shared pix, so we can't modify it -> allocate a new
-            // one & ensure that the shared one is reusable
+        if (m->reordered_input_picture[0]->shared || s->c.avctx->rc_buffer_size ||
+            (s->mjpeg_ctx && !s->c.chroma_y_shift &&
+             (s->c.avctx->flags & (AV_CODEC_FLAG_GRAY | AV_CODEC_FLAG_PSNR)) ==
+             (AV_CODEC_FLAG_GRAY | AV_CODEC_FLAG_PSNR))) {
+            // Preserve input for sharing, VBV retries or grayscale PSNR.
             av_frame_move_ref(s->new_pic, m->reordered_input_picture[0]->f);
 
             ret = prepare_picture(s, m->reordered_input_picture[0]->f, s->new_pic);
@@ -1994,18 +2169,41 @@ vbv_retry:
             RateControlContext *rcc = &m->rc_context;
             int max_size = FFMAX(rcc->buffer_index * avctx->rc_max_available_vbv_use, rcc->buffer_index - 500);
             int hq = (avctx->mb_decision == FF_MB_DECISION_RD || avctx->trellis);
-            int min_step = hq ? 1 : (1<<(FF_LAMBDA_SHIFT + 7))/139;
+            int min_step = hq || s->c.q_scale_type ? 1 : (1<<(FF_LAMBDA_SHIFT + 7))/139;
 
-            if (put_bits_count(&s->pb) + 32 * seq_end > max_size &&
-                s->lambda < m->lmax) {
-                m->next_lambda = FFMAX(s->lambda + min_step, s->lambda *
-                                       (s->c.qscale + 1) / s->c.qscale);
-                if (s->adaptive_quant) {
-                    for (int i = 0; i < s->c.mb_height * s->c.mb_stride; i++)
-                        s->lambda_table[i] =
-                            FFMAX(s->lambda_table[i] + min_step,
-                                  s->lambda_table[i] * (s->c.qscale + 1) /
-                                  s->c.qscale);
+            const int oversized = put_bits_count(&s->pb) + 32 * seq_end > max_size;
+            const int relax_qmax = oversized && vbv_relax_nonlinear_qmax(m);
+            const int limit = oversized ? vbv_lambda_limit(m) : 0;
+
+            if (oversized && (relax_qmax || vbv_can_raise_lambda(m, limit))) {
+                if (relax_qmax) {
+                    /* Lifting qmax already raises the quantizer at this lambda. */
+                    m->next_lambda = s->c.cur_pic.ptr->f->quality;
+                } else {
+                    const int code = s->c.qscale;
+                    int qscale = code;
+                    int next_qscale = code + 1;
+                    /* Adaptive encoding leaves a macroblock lambda in s->lambda. */
+                    int lambda = s->c.q_scale_type && s->adaptive_quant ?
+                                 s->c.cur_pic.ptr->f->quality : s->lambda;
+
+                    if (s->c.q_scale_type) {
+                        /* At code 31, keep the preceding step ratio for other MBs. */
+                        next_qscale = ff_mpeg2_non_linear_qscale[FFMIN(next_qscale, 31)];
+                        qscale = ff_mpeg2_non_linear_qscale[FFMIN(qscale, 30)];
+                    }
+                    m->next_lambda = vbv_next_lambda(lambda, min_step, qscale, next_qscale);
+                    if (s->c.q_scale_type && code < 31 && !s->adaptive_quant &&
+                        !(s->mpv_flags & FF_MPV_FLAG_QP_RD)) {
+                        if (!hq)
+                            m->next_lambda = FFMAX(m->next_lambda, nonlinear_qscale_boundary(code) + 1);
+                        if (code < 30)
+                            m->next_lambda = FFMIN(m->next_lambda, nonlinear_qscale_boundary(code + 1));
+                    }
+                    if (s->c.q_scale_type)
+                        m->next_lambda = FFMIN(m->next_lambda, limit);
+                    if (s->adaptive_quant)
+                        vbv_raise_mb_lambdas(m, limit, min_step, qscale, next_qscale);
                 }
                 s->c.mb_skipped = 0;        // done in frame_start()
                 // done in encode_picture() so we must undo it
@@ -2279,6 +2477,25 @@ static void get_visual_weight(int16_t *weight, const uint8_t *ptr, int stride)
     }
 }
 
+static av_always_inline void quantize_blocks(MPVEncContext *const s,
+                                             const int *skip_dct, int first, int last)
+{
+    for (int i = first; i < last; i++) {
+        if (!skip_dct[i]) {
+            int overflow;
+            s->c.block_last_index[i] = s->dct_quantize(s, s->block[i], i, s->c.qscale, &overflow);
+            // FIXME we could decide to change to quantizer instead of
+            // clipping
+            // JS: I don't think that would be a good idea it could lower
+            //     quality instead of improve it. Just INTRADC clipping
+            //     deserves changes in quantizer
+            if (overflow)
+                clip_coeffs(s, s->block[i], s->c.block_last_index[i]);
+        } else
+            s->c.block_last_index[i] = -1;
+    }
+}
+
 static av_always_inline void encode_mb_internal(MPVEncContext *const s,
                                                 int motion_x, int motion_y,
                                                 int mb_block_height,
@@ -2304,7 +2521,7 @@ static av_always_inline void encode_mb_internal(MPVEncContext *const s,
     ptrdiff_t wrap_y, wrap_c;
 
     for (i = 0; i < mb_block_count; i++)
-        skip_dct[i] = s->skipdct;
+        skip_dct[i] = s->skipdct & (1U << i);
 
     if (s->adaptive_quant) {
         const int last_qp = s->c.qscale;
@@ -2396,27 +2613,24 @@ static av_always_inline void encode_mb_internal(MPVEncContext *const s,
             }
         }
 
-        s->pdsp.get_pixels(s->block[0], ptr_y,                  wrap_y);
-        s->pdsp.get_pixels(s->block[1], ptr_y + 8,              wrap_y);
-        s->pdsp.get_pixels(s->block[2], ptr_y + dct_offset,     wrap_y);
-        s->pdsp.get_pixels(s->block[3], ptr_y + dct_offset + 8, wrap_y);
+        for (i = 0; i < 4; i++) {
+            if (!skip_dct[i])
+                s->pdsp.get_pixels(s->block[i],
+                                    ptr_y + (i & 1) * 8 + (i >> 1) * dct_offset,
+                                    wrap_y);
+        }
 
         if (s->c.avctx->flags & AV_CODEC_FLAG_GRAY) {
-            skip_dct[4] = 1;
-            skip_dct[5] = 1;
+            for (i = 4; i < mb_block_count; i++)
+                skip_dct[i] = 1;
         } else {
-            s->pdsp.get_pixels(s->block[4], ptr_cb, wrap_c);
-            s->pdsp.get_pixels(s->block[5], ptr_cr, wrap_c);
-            if (chroma_format == CHROMA_422) {
-                s->pdsp.get_pixels(s->block[6], ptr_cb + uv_dct_offset, wrap_c);
-                s->pdsp.get_pixels(s->block[7], ptr_cr + uv_dct_offset, wrap_c);
-            } else if (chroma_format == CHROMA_444) {
-                s->pdsp.get_pixels(s->block[ 6], ptr_cb + 8, wrap_c);
-                s->pdsp.get_pixels(s->block[ 7], ptr_cr + 8, wrap_c);
-                s->pdsp.get_pixels(s->block[ 8], ptr_cb + uv_dct_offset, wrap_c);
-                s->pdsp.get_pixels(s->block[ 9], ptr_cr + uv_dct_offset, wrap_c);
-                s->pdsp.get_pixels(s->block[10], ptr_cb + uv_dct_offset + 8, wrap_c);
-                s->pdsp.get_pixels(s->block[11], ptr_cr + uv_dct_offset + 8, wrap_c);
+            for (i = 4; i < mb_block_count; i += 2) {
+                int offset;
+                if (skip_dct[i])
+                    continue;
+                offset = chroma_block_offset((i - 4) / 2, chroma_x_shift, uv_dct_offset);
+                s->pdsp.get_pixels(s->block[i],     ptr_cb + offset, wrap_c);
+                s->pdsp.get_pixels(s->block[i + 1], ptr_cr + offset, wrap_c);
             }
         }
     } else {
@@ -2488,8 +2702,8 @@ static av_always_inline void encode_mb_internal(MPVEncContext *const s,
                             dest_y + dct_offset + 8, wrap_y);
 
         if (s->c.avctx->flags & AV_CODEC_FLAG_GRAY) {
-            skip_dct[4] = 1;
-            skip_dct[5] = 1;
+            for (i = 4; i < mb_block_count; i++)
+                skip_dct[i] = 1;
         } else {
             s->pdsp.diff_pixels(s->block[4], ptr_cb, dest_cb, wrap_c);
             s->pdsp.diff_pixels(s->block[5], ptr_cr, dest_cr, wrap_c);
@@ -2539,17 +2753,12 @@ static av_always_inline void encode_mb_internal(MPVEncContext *const s,
             get_visual_weight(weight[2], ptr_y + dct_offset    , wrap_y);
         if (!skip_dct[3])
             get_visual_weight(weight[3], ptr_y + dct_offset + 8, wrap_y);
-        if (!skip_dct[4])
-            get_visual_weight(weight[4], ptr_cb                , wrap_c);
-        if (!skip_dct[5])
-            get_visual_weight(weight[5], ptr_cr                , wrap_c);
-        if (!chroma_y_shift) { /* 422 */
-            if (!skip_dct[6])
-                get_visual_weight(weight[6], ptr_cb + uv_dct_offset,
-                                  wrap_c);
-            if (!skip_dct[7])
-                get_visual_weight(weight[7], ptr_cr + uv_dct_offset,
-                                  wrap_c);
+        for (i = 4; i < mb_block_count; i++) {
+            int offset;
+            if (skip_dct[i])
+                continue;
+            offset = chroma_block_offset((i - 4) / 2, chroma_x_shift, uv_dct_offset);
+            get_visual_weight(weight[i], (i & 1 ? ptr_cr : ptr_cb) + offset, wrap_c);
         }
         memcpy(orig[0], s->block[0], sizeof(int16_t) * 64 * mb_block_count);
     }
@@ -2557,19 +2766,16 @@ static av_always_inline void encode_mb_internal(MPVEncContext *const s,
     /* DCT & quantize */
     av_assert2(s->c.out_format != FMT_MJPEG || s->c.qscale == 8);
     {
-        for (i = 0; i < mb_block_count; i++) {
-            if (!skip_dct[i]) {
-                int overflow;
-                s->c.block_last_index[i] = s->dct_quantize(s, s->block[i], i, s->c.qscale, &overflow);
-                // FIXME we could decide to change to quantizer instead of
-                // clipping
-                // JS: I don't think that would be a good idea it could lower
-                //     quality instead of improve it. Just INTRADC clipping
-                //     deserves changes in quantizer
-                if (overflow)
-                    clip_coeffs(s, s->block[i], s->c.block_last_index[i]);
-            } else
-                s->c.block_last_index[i] = -1;
+        if (s->mjpeg_ctx && !chroma_y_shift) {
+            const int bottom = s->skipdct & 1;
+            const int chroma_blocks = mb_block_count / 2 - 2;
+            int first = bottom * 2;
+            memset(s->c.block_last_index, -1, mb_block_count * sizeof(*s->c.block_last_index));
+            quantize_blocks(s, skip_dct, first, first + 2);
+            first = 4 + bottom * chroma_blocks;
+            quantize_blocks(s, skip_dct, first, first + chroma_blocks);
+        } else {
+            quantize_blocks(s, skip_dct, 0, mb_block_count);
         }
         if (s->quantizer_noise_shaping) {
             for (i = 0; i < mb_block_count; i++) {
@@ -2597,15 +2803,13 @@ static av_always_inline void encode_mb_internal(MPVEncContext *const s,
     }
 
     if ((s->c.avctx->flags & AV_CODEC_FLAG_GRAY) && s->c.mb_intra) {
-        s->c.block_last_index[4] =
-        s->c.block_last_index[5] = 0;
-        s->block[4][0] =
-        s->block[5][0] = (1024 + s->c.c_dc_scale / 2) / s->c.c_dc_scale;
-        if (!chroma_y_shift) { /* 422 / 444 */
-            for (i=6; i<12; i++) {
-                s->c.block_last_index[i] = 0;
-                s->block[i][0] = s->block[4][0];
-            }
+        /* AIC quantizes the DC prediction residual itself. */
+        const int dc = s->c.h263_aic ? 1024 : (1024 + s->c.c_dc_scale / 2) / s->c.c_dc_scale;
+        for (i = 4; i < mb_block_count; i++) {
+            /* The block may still hold the previous in-place IDCT output. */
+            s->c.bdsp.clear_block(s->block[i]);
+            s->c.block_last_index[i] = 0;
+            s->block[i][0] = dc;
         }
     }
 
@@ -2725,9 +2929,9 @@ COPY_CONTEXT(reset, store, MPVEncContext, MBBackup)
 
 static void encode_mb_hq(MPVEncContext *const s, MBBackup *const backup, MBBackup *const best,
                          PutBitContext pb[2], PutBitContext pb2[2], PutBitContext tex_pb[2],
-                         int *dmin, int *next_block, int motion_x, int motion_y)
+                         int64_t *dmin, int *next_block, int motion_x, int motion_y)
 {
-    int score;
+    int64_t score;
     uint8_t *dest_backup[3];
 
     reset_context_before_encode(s, backup);
@@ -2759,7 +2963,7 @@ static void encode_mb_hq(MPVEncContext *const s, MBBackup *const backup, MBBacku
         mpv_reconstruct_mb(s, s->block);
 
         score *= s->lambda2;
-        score += sse_mb(s) << FF_LAMBDA_SHIFT;
+        score += (int64_t)sse_mb(s) * FF_LAMBDA_SCALE;
     }
 
     if(*next_block){
@@ -2782,6 +2986,9 @@ static int sse(const MPVEncContext *const s, const uint8_t *src1, const uint8_t 
 
     if(w==16 && h==16)
         return s->sse_cmp[0](NULL, src1, src2, stride, 16);
+    else if (w == 16 && h == 8)
+        return s->sse_cmp[1](NULL, src1, src2, stride, 8) +
+               s->sse_cmp[1](NULL, src1 + 8, src2 + 8, stride, 8);
     else if(w==8 && h==8)
         return s->sse_cmp[1](NULL, src1, src2, stride, 8);
 
@@ -2798,28 +3005,26 @@ static int sse(const MPVEncContext *const s, const uint8_t *src1, const uint8_t 
 
 static int sse_mb(MPVEncContext *const s)
 {
-    int w= 16;
-    int h= 16;
-    int chroma_mb_w = w >> s->c.chroma_x_shift;
-    int chroma_mb_h = h >> s->c.chroma_y_shift;
+    const int w = FFMIN(16, s->c.width - s->c.mb_x * 16);
+    const int h = FFMIN(16, s->c.height - s->c.mb_y * 16);
+    const int chroma_mb_w = 16 >> s->c.chroma_x_shift;
+    const int chroma_mb_h = 16 >> s->c.chroma_y_shift;
+    const ptrdiff_t y_offset = s->c.mb_x * 16 + s->c.mb_y * s->c.linesize * 16;
+    const ptrdiff_t c_offset = s->c.mb_x * chroma_mb_w + s->c.mb_y * s->c.uvlinesize * chroma_mb_h;
+    const uint8_t *y = s->new_pic->data[0] + y_offset;
+    const uint8_t *cb = s->new_pic->data[1] + c_offset;
+    const uint8_t *cr = s->new_pic->data[2] + c_offset;
 
-    if (s->c.mb_x*16 + 16 > s->c.width ) w = s->c.width - s->c.mb_x*16;
-    if (s->c.mb_y*16 + 16 > s->c.height) h = s->c.height- s->c.mb_y*16;
+    if (w == 16 && h == 16)
+        return s->n_sse_cmp[0](s, y, s->c.dest[0], s->c.linesize, 16) +
+               s->n_sse_cmp[1](s, cb, s->c.dest[1], s->c.uvlinesize, chroma_mb_h) +
+               s->n_sse_cmp[1](s, cr, s->c.dest[2], s->c.uvlinesize, chroma_mb_h);
 
-    if(w==16 && h==16)
-        return s->n_sse_cmp[0](s, s->new_pic->data[0] + s->c.mb_x * 16 + s->c.mb_y * s->c.linesize * 16,
-                               s->c.dest[0], s->c.linesize, 16) +
-               s->n_sse_cmp[1](s, s->new_pic->data[1] + s->c.mb_x * chroma_mb_w + s->c.mb_y * s->c.uvlinesize * chroma_mb_h,
-                               s->c.dest[1], s->c.uvlinesize, chroma_mb_h) +
-               s->n_sse_cmp[1](s, s->new_pic->data[2] + s->c.mb_x * chroma_mb_w + s->c.mb_y * s->c.uvlinesize * chroma_mb_h,
-                               s->c.dest[2], s->c.uvlinesize, chroma_mb_h);
-    else
-        return  sse(s, s->new_pic->data[0] + s->c.mb_x * 16 + s->c.mb_y * s->c.linesize * 16,
-                    s->c.dest[0], w, h, s->c.linesize) +
-                sse(s, s->new_pic->data[1] + s->c.mb_x * chroma_mb_w + s->c.mb_y * s->c.uvlinesize * chroma_mb_h,
-                    s->c.dest[1], w >> s->c.chroma_x_shift, h >> s->c.chroma_y_shift, s->c.uvlinesize) +
-                sse(s, s->new_pic->data[2] + s->c.mb_x * chroma_mb_w + s->c.mb_y * s->c.uvlinesize * chroma_mb_h,
-                    s->c.dest[2], w >> s->c.chroma_x_shift, h >> s->c.chroma_y_shift, s->c.uvlinesize);
+    const int cw = AV_CEIL_RSHIFT(w, s->c.chroma_x_shift);
+    const int ch = AV_CEIL_RSHIFT(h, s->c.chroma_y_shift);
+    return sse(s, y,  s->c.dest[0], w, h, s->c.linesize) +
+           sse(s, cb, s->c.dest[1], cw, ch, s->c.uvlinesize) +
+           sse(s, cr, s->c.dest[2], cw, ch, s->c.uvlinesize);
 }
 
 static int pre_estimate_motion_thread(AVCodecContext *c, void *arg){
@@ -2980,6 +3185,8 @@ int ff_mpv_reallocate_putbitbuffer(MPVEncContext *const s, size_t threshold, siz
 static int encode_thread(AVCodecContext *c, void *arg){
     MPVEncContext *const s = *(void**)arg;
     int chr_w = 16 >> s->c.chroma_x_shift;
+    const int row_passes = s->mjpeg_ctx && !s->c.chroma_y_shift ? 2 : 1;
+    const int psnr_per_pass = row_passes == 2 && !(c->flags & AV_CODEC_FLAG_GRAY);
     int chr_h = 16 >> s->c.chroma_y_shift;
     int i;
     MBBackup best_s = { 0 }, backup_s;
@@ -3028,7 +3235,10 @@ static int encode_thread(AVCodecContext *c, void *arg){
     s->c.resync_mb_y = 0;
     s->c.first_slice_line = 1;
     s->ptr_lastgob = s->pb.buf;
-    for (int mb_y_order = s->c.start_mb_y; mb_y_order < s->c.end_mb_y; mb_y_order++) {
+    /* JPEG 4:2:2 and 4:4:4 encode each row in two 8-pixel passes. */
+    for (int mb_y_order = s->c.start_mb_y * row_passes;
+         mb_y_order < s->c.end_mb_y * row_passes; mb_y_order++) {
+        const int pass = mb_y_order % row_passes;
         int mb_y;
         if (CONFIG_SPEEDHQ_ENCODER && s->c.codec_id == AV_CODEC_ID_SPEEDHQ) {
             int first_in_slice;
@@ -3037,8 +3247,17 @@ static int encode_thread(AVCodecContext *c, void *arg){
                 ff_speedhq_end_slice(s);
             s->last_dc[0] = s->last_dc[1] = s->last_dc[2] = 1024;
         } else {
-            mb_y = mb_y_order;
+            mb_y = mb_y_order / row_passes;
         }
+        const int has_bottom = row_passes == 2 && 16 * mb_y + 8 < s->c.height;
+        /* Do not feed replicated rows from an absent MCU row to the denoiser. */
+        if (pass && !has_bottom)
+            break;
+
+        /* Bit 0 also selects the bottom pass in the quantizer and scan writer. */
+        s->skipdct = row_passes == 1 ? 0
+                   : s->c.chroma_format == CHROMA_422
+                   ? (pass ? 0x033 : 0x0cc) : (pass ? 0x0f3 : 0xf0c);
         s->c.mb_x = 0;
         s->c.mb_y = mb_y;
 
@@ -3048,7 +3267,7 @@ static int encode_thread(AVCodecContext *c, void *arg){
         for (int mb_x = 0; mb_x < s->c.mb_width; mb_x++) {
             int mb_type, xy;
 //            int d;
-            int dmin= INT_MAX;
+            int64_t dmin = INT64_MAX;
             int dir;
             int size_increase =  s->c.avctx->internal->byte_buffer_size/4
                                + s->c.mb_width*MAX_MB_BYTES;
@@ -3076,7 +3295,7 @@ static int encode_thread(AVCodecContext *c, void *arg){
             mb_type = s->mb_type[xy];
 
             /* write gob / video packet header  */
-            if(s->rtp_mode){
+            if (s->rtp_mode && !pass) {
                 int current_packet_size, is_gob_start;
 
                 current_packet_size = put_bytes_count(&s->pb, 1)
@@ -3102,8 +3321,10 @@ static int encode_thread(AVCodecContext *c, void *arg){
                         s->mb_skip_run)
                         is_gob_start=0;
                     break;
+                case AV_CODEC_ID_AMV:
                 case AV_CODEC_ID_MJPEG:
-                    if (s->c.mb_x == 0 && s->c.mb_y != 0) is_gob_start = 1;
+                    /* RST markers must match the one-row restart interval. */
+                    is_gob_start = s->c.slice_context_count > 1 && !mb_x && mb_y;
                     break;
                 }
 
@@ -3312,9 +3533,10 @@ static int encode_thread(AVCodecContext *c, void *arg){
                     s->c.mbintra_table[xy] = 1;
                 }
 
-                if ((s->mpv_flags & FF_MPV_FLAG_QP_RD) && dmin < INT_MAX) {
+                if ((s->mpv_flags & FF_MPV_FLAG_QP_RD) && dmin < INT64_MAX) {
                     if (best_s.c.mv_type == MV_TYPE_16X16) { //FIXME move 4mv after QPRD
                         const int last_qp = backup_s.c.qscale;
+                        const int qmax = s->c.q_scale_type ? vbv_qscale_max(s->parent) : qscale_max(s);
                         int qpi, qp, dc[6];
                         int16_t ac[6][16];
                         const int mvdir = (best_s.c.mv_dir & MV_DIR_BACKWARD) ? 1 : 0;
@@ -3336,7 +3558,7 @@ static int encode_thread(AVCodecContext *c, void *arg){
                         for(; qpi<4; qpi++){
                             int dquant= dquant_tab[qpi];
                             qp= last_qp + dquant;
-                            if (qp < s->c.avctx->qmin || qp > s->c.avctx->qmax)
+                            if (qp < s->c.avctx->qmin || qp > qmax)
                                 continue;
                             backup_s.dquant= dquant;
                             if(storecoefs){
@@ -3379,9 +3601,11 @@ static int encode_thread(AVCodecContext *c, void *arg){
                                  &dmin, &next_block, 0, 0);
                 }
                 if (!best_s.c.mb_intra && s->mpv_flags & FF_MPV_FLAG_SKIP_RD) {
-                    int coded=0;
-                    for(i=0; i<6; i++)
-                        coded |= s->c.block_last_index[i];
+                    const int block_count = 4 + (8 >> (s->c.chroma_x_shift +
+                                                       s->c.chroma_y_shift));
+                    int coded = 0;
+                    for (i = 0; i < block_count; i++)
+                        coded |= best_s.c.block_last_index[i] >= 0;
                     if(coded){
                         int mx,my;
                         memcpy(s->c.mv, best_s.c.mv, sizeof(s->c.mv));
@@ -3404,7 +3628,7 @@ static int encode_thread(AVCodecContext *c, void *arg){
                         s->c.mv[1][0][0] = best_s.mv[1][0][0];
                         s->c.mv[1][0][1] = best_s.mv[1][0][1];*/
                         backup_s.dquant= 0;
-                        s->skipdct=1;
+                        s->skipdct=~0U;
                         encode_mb_hq(s, &backup_s, &best_s, pb, pb2, tex_pb,
                                         &dmin, &next_block, mx, my);
                         s->skipdct=0;
@@ -3435,10 +3659,11 @@ static int encode_thread(AVCodecContext *c, void *arg){
                     s->c.out_format == FMT_H263 && s->c.pict_type != AV_PICTURE_TYPE_B)
                     ff_h263_update_mb(s);
 
-                if(next_block==0){ //FIXME 16 vs linesize16
+                /* Copy the winning reconstruction if it is in scratch. */
+                if (!next_block) {
                     s->c.hdsp.put_pixels_tab[0][0](s->c.dest[0], s->c.sc.rd_scratchpad                     , s->c.linesize  ,16);
-                    s->c.hdsp.put_pixels_tab[1][0](s->c.dest[1], s->c.sc.rd_scratchpad + 16*s->c.linesize    , s->c.uvlinesize, 8);
-                    s->c.hdsp.put_pixels_tab[1][0](s->c.dest[2], s->c.sc.rd_scratchpad + 16*s->c.linesize + 8, s->c.uvlinesize, 8);
+                    s->c.hdsp.put_pixels_tab[1][0](s->c.dest[1], s->c.sc.rd_scratchpad + 16*s->c.linesize    , s->c.uvlinesize, chr_h);
+                    s->c.hdsp.put_pixels_tab[1][0](s->c.dest[2], s->c.sc.rd_scratchpad + 16*s->c.linesize + 8, s->c.uvlinesize, chr_h);
                 }
 
                 if (s->c.avctx->mb_decision == FF_MB_DECISION_BITS)
@@ -3580,22 +3805,25 @@ static int encode_thread(AVCodecContext *c, void *arg){
 #endif
             }
 
-            if (s->c.avctx->flags & AV_CODEC_FLAG_PSNR) {
-                int w= 16;
-                int h= 16;
-
-                if (s->c.mb_x*16 + 16 > s->c.width ) w = s->c.width - s->c.mb_x*16;
-                if (s->c.mb_y*16 + 16 > s->c.height) h = s->c.height- s->c.mb_y*16;
+            if ((c->flags & AV_CODEC_FLAG_PSNR) &&
+                (psnr_per_pass || pass || !has_bottom)) {
+                /* Compare each pass before the next macroblock can overwrite its input. */
+                const int line = psnr_per_pass ? pass * 8 : 0;
+                const int w = FFMIN(16, s->c.width - 16 * s->c.mb_x);
+                const int h = FFMIN(psnr_per_pass ? 8 : 16, s->c.height - 16 * s->c.mb_y - line);
+                const int y_offset = (16 * s->c.mb_y + line) * s->c.linesize;
+                const int c_offset = (chr_h * s->c.mb_y + line) * s->c.uvlinesize;
 
                 s->encoding_error[0] += sse(
-                    s, s->new_pic->data[0] + s->c.mb_x*16 + s->c.mb_y*s->c.linesize*16,
-                    s->c.dest[0], w, h, s->c.linesize);
-                s->encoding_error[1] += sse(
-                    s, s->new_pic->data[1] + s->c.mb_x*chr_w + s->c.mb_y*s->c.uvlinesize*chr_h,
-                    s->c.dest[1], w>>s->c.chroma_x_shift, h>>s->c.chroma_y_shift, s->c.uvlinesize);
-                s->encoding_error[2] += sse(
-                    s, s->new_pic->data[2] + s->c.mb_x*chr_w + s->c.mb_y*s->c.uvlinesize*chr_h,
-                    s->c.dest[2], w>>s->c.chroma_x_shift, h>>s->c.chroma_y_shift, s->c.uvlinesize);
+                    s, s->new_pic->data[0] + s->c.mb_x * 16 + y_offset,
+                    s->c.dest[0] + line * s->c.linesize, w, h, s->c.linesize);
+                for (int plane = 1; plane < 3; plane++) {
+                    s->encoding_error[plane] += sse(
+                        s, s->new_pic->data[plane] + s->c.mb_x * chr_w + c_offset,
+                        s->c.dest[plane] + line * s->c.uvlinesize,
+                        AV_CEIL_RSHIFT(w, s->c.chroma_x_shift),
+                        AV_CEIL_RSHIFT(h, s->c.chroma_y_shift), s->c.uvlinesize);
+                }
             }
             if (s->loop_filter) {
                 if (CONFIG_H263_ENCODER && s->c.out_format == FMT_H263)
@@ -3667,10 +3895,14 @@ static int estimate_qp(MPVMainEncContext *const m, int dry_run)
         s->c.cur_pic.ptr->f->quality = quality;
         if (s->c.cur_pic.ptr->f->quality < 0)
             return -1;
+    } else if (s->c.q_scale_type) {
+        AVFrame *frame = s->c.cur_pic.ptr->f;
+        /* A cap-only VBV retry uses this quality without changing lambda. */
+        frame->quality = av_clip(frame->quality, 0, FF_LAMBDA_MAX);
     }
 
     if(s->adaptive_quant){
-        init_qscale_tab(s);
+        init_qscale_tab(s, vbv_qscale_max(m));
 
         switch (s->c.codec_id) {
         case AV_CODEC_ID_MPEG4:

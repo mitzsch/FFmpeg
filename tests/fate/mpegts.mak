@@ -29,6 +29,45 @@ FATE_MPEGTS_PROBE-$(call DEMDEC, MPEGTS) += fate-mpegts-probe-pmt-merge
 fate-mpegts-probe-pmt-merge: SRC = $(TARGET_SAMPLES)/mpegts/pmtchange.ts
 fate-mpegts-probe-pmt-merge: CMD = run $(PROBE_CODEC_NAME_COMMAND) -merge_pmt_versions 1 -i "$(SRC)"
 
+# Shanghai DTMB 522, program 301. The first PES starts inside a frame.
+# A later frame spans two PES packets with the data alignment indicator clear.
+FATE_MPEGTS_PROBE-$(call PARSERDEM, DRA, MPEGTS) += fate-mpegts-dra-demux
+fate-mpegts-dra-demux: CMD = probe -v error -of compact -select_streams i:0x28a -show_data_hash sha256 \
+    -show_entries packet=pts,dts,duration,size,data_hash:stream=codec_name,codec_tag_string,sample_rate,channels,id,time_base \
+    $(TARGET_SAMPLES)/dra/shanghai-522-dra.ts
+
+# Probe the radio excerpt on an unregistered private PID.
+FATE_MPEGTS_FFMPEG_FFPROBE-$(call DEMMUX, DATA DRA MPEGTS, MPEGTS, PIPE_PROTOCOL) += fate-mpegts-dra-probe-private-frames
+fate-mpegts-dra-probe-private-frames: CMD = ffmpeg -v error -f data -i $(TARGET_SAMPLES)/dra/cdr-02bf.dra \
+    -map 0:d -c copy -f mpegts pipe:1 | \
+    probe -v error -f mpegts -of compact -show_data_hash sha256 -show_entries stream=codec_name:packet=size,duration,data_hash pipe:
+
+# Start and end on DRA+ frame boundaries. The second apparent header
+# straddles a TS packet boundary. Only the middle PES is complete.
+FATE_MPEGTS_FFMPEG_FFPROBE-$(call DEMMUX, DRA MPEGTS, MPEGTS, PIPE_PROTOCOL) += fate-mpegts-dra-recovery-probe
+fate-mpegts-dra-recovery-probe: CMD = ffmpeg -v error -stream_loop 1 -f dra -i $(TARGET_SAMPLES)/dra/cdr-02bf.dra \
+    -bitexact -c copy -pes_payload_size 320 -pat_period 0.001 -f mpegts pipe:1 | \
+    dd bs=1 skip=590 count=1664 2>/dev/null | \
+    probe -v error -of compact -show_data_hash sha256 -show_entries packet=size,data_hash:format=format_name pipe:
+
+# The clip starts after the SBR configuration. The parser identifies the
+# doubled rate. The PMT carries the mono core rate and channel count.
+FATE_MPEGTS_FFMPEG_FFPROBE-$(call REMUX, MPEGTS, DRA_DEMUXER DRA_PARSER) += fate-mpegts-dra-plus-remux
+fate-mpegts-dra-plus-remux: CMD = stream_remux dra $(TARGET_SAMPLES)/dra/cdr-02bf.dra "" mpegts \
+    "" "" "-c:a copy" "-show_entries stream=codec_name,codec_tag_string -of compact"
+
+# One-block frames are grouped into six blocks per packet, and PES packets that
+# hold several access units are split again.
+FATE_MPEGTS_FFMPEG_FFPROBE-$(call ALLYES, EAC3_DEMUXER AC3_PARSER MPEGTS_MUXER MPEGTS_DEMUXER FILE_PROTOCOL) += fate-mpegts-eac3-pes
+fate-mpegts-eac3-pes: CLEANFILES = tests/data/mpegts-eac3-pes.ts tests/data/mpegts-eac3-pes2.ts
+fate-mpegts-eac3-pes: CMD = ffmpeg -y -i $(TARGET_SAMPLES)/eac3/serenity_english_5.1_1536_small.eac3 -c copy -pes_payload_size 20000 $(TARGET_PATH)/tests/data/mpegts-eac3-pes.ts && \
+    ffmpeg -y -fflags +noparse+nofillin -i $(TARGET_PATH)/tests/data/mpegts-eac3-pes.ts -c copy -copyinkf $(TARGET_PATH)/tests/data/mpegts-eac3-pes2.ts && \
+    probe -v error -fflags +noparse+nofillin -show_entries packet=pts,size -of csv=p=0 $(TARGET_PATH)/tests/data/mpegts-eac3-pes2.ts
+
+FATE_MPEGTS_FFMPEG_FFPROBE-$(call REMUX, MPEGTS, DRA_PARSER) += fate-mpegts-dra-remux
+fate-mpegts-dra-remux: CMD = stream_remux mpegts $(TARGET_SAMPLES)/dra/shanghai-522-dra.ts "" mpegts \
+    "-map 0:a:0" "" "-c:a copy" "-show_entries stream=codec_name,codec_tag_string -of compact"
+
 FATE_MPEGTS_PROBE-$(call DEMDEC, MPEGTS, HEVC, LOAS_DEMUXER) += fate-mpegts-probe-program-compact
 fate-mpegts-probe-program-compact: SRC = $(TARGET_SAMPLES)/mpegts/loewe.ts
 fate-mpegts-probe-program-compact: CMD = run ffprobe$(PROGSSUF)$(EXESUF) -v 0 -bitexact -of compact \

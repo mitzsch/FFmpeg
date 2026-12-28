@@ -67,6 +67,7 @@ typedef struct ALACContext {
     AVCodecContext *avctx;
     GetBitContext gb;
     int channels;
+    uint8_t channel_offsets[ALAC_MAX_CHANNELS];
 
     int32_t *predict_error_buffer[2];
     int32_t *output_samples_buffer[2];
@@ -84,6 +85,7 @@ typedef struct ALACContext {
 
     int direct_output;
     int extra_bit_bug;
+    int rice_history_bug;
 
     ALACDSPContext dsp;
 } ALACContext;
@@ -120,7 +122,7 @@ static int rice_decompress(ALACContext *alac, int32_t *output_buffer,
 
     for (i = 0; i < nb_samples; i++) {
         int k;
-        unsigned int x;
+        unsigned int x, coded;
 
         if (get_bits_left(gb) <= 0)
             return AVERROR_INVALIDDATA;
@@ -128,13 +130,14 @@ static int rice_decompress(ALACContext *alac, int32_t *output_buffer,
         /* calculate rice param and decode next value */
         k = av_log2((history >> 9) + 3);
         k = FFMIN(k, alac->rice_limit);
-        x = decode_scalar(gb, k, bps);
-        x += sign_modifier;
+        coded = decode_scalar(gb, k, bps);
+        x = coded + sign_modifier;
         sign_modifier = 0;
         output_buffer[i] = (x >> 1) ^ -(x & 1);
 
-        /* update the history */
-        if (x > 0xffff)
+        /* The reference clamps on the coded residual. Older FFmpeg encoders
+         * included the zero-run modifier in the clamp test. */
+        if ((alac->rice_history_bug ? x : coded) > 0xffff)
             history = 0xffff;
         else
             history +=         x * rice_history_mult -
@@ -285,7 +288,7 @@ static int decode_element(AVCodecContext *avctx, AVFrame *frame, int ch_index,
     alac->nb_samples = output_samples;
     if (alac->direct_output) {
         for (ch = 0; ch < channels; ch++)
-            alac->output_samples_buffer[ch] = (int32_t *)frame->extended_data[ch_index + ch];
+            alac->output_samples_buffer[ch] = (int32_t *)frame->extended_data[alac->channel_offsets[ch_index + ch]];
     }
 
     if (is_compressed) {
@@ -396,7 +399,7 @@ static int decode_element(AVCodecContext *avctx, AVFrame *frame, int ch_index,
     switch(alac->sample_size) {
     case 16: {
         for (ch = 0; ch < channels; ch++) {
-            int16_t *outbuffer = (int16_t *)frame->extended_data[ch_index + ch];
+            int16_t *outbuffer = (int16_t *)frame->extended_data[alac->channel_offsets[ch_index + ch]];
             for (i = 0; i < alac->nb_samples; i++)
                 *outbuffer++ = alac->output_samples_buffer[ch][i];
         }}
@@ -444,15 +447,12 @@ static int alac_decode_frame(AVCodecContext *avctx, AVFrame *frame,
         }
 
         channels = (element == TYPE_CPE) ? 2 : 1;
-        if (ch + channels > alac->channels ||
-            ff_alac_channel_layout_offsets[alac->channels - 1][ch] + channels > alac->channels) {
+        if (ch + channels > alac->channels) {
             av_log(avctx, AV_LOG_ERROR, "invalid element channel count\n");
             return AVERROR_INVALIDDATA;
         }
 
-        ret = decode_element(avctx, frame,
-                             ff_alac_channel_layout_offsets[alac->channels - 1][ch],
-                             channels);
+        ret = decode_element(avctx, frame, ch, channels);
         if (ret < 0 && get_bits_left(&alac->gb))
             return ret;
 
@@ -552,7 +552,8 @@ static int alac_set_info(ALACContext *alac)
 
 static av_cold int alac_decode_init(AVCodecContext * avctx)
 {
-    int ret;
+    int ch = 0, ret;
+    uint64_t mask;
     ALACContext *alac = avctx->priv_data;
     alac->avctx = avctx;
 
@@ -578,6 +579,10 @@ static av_cold int alac_decode_init(AVCodecContext * avctx)
     }
     avctx->bits_per_raw_sample = alac->sample_size;
     avctx->sample_rate         = alac->sample_rate;
+    if (alac->sample_rate <= 0) {
+        av_log(avctx, AV_LOG_ERROR, "Invalid sample rate %d\n", alac->sample_rate);
+        return AVERROR_INVALIDDATA;
+    }
 
     if (alac->channels < 1) {
         av_log(avctx, AV_LOG_WARNING, "Invalid channel count\n");
@@ -590,8 +595,34 @@ static av_cold int alac_decode_init(AVCodecContext * avctx)
                                       alac->channels);
         return AVERROR_PATCHWELCOME;
     }
-    av_channel_layout_uninit(&avctx->ch_layout);
-    avctx->ch_layout = ff_alac_ch_layouts[alac->channels - 1];
+    /* Map ALAC's fixed coded order to native output, independently of the
+     * supplied layout's storage order. Keep its surround speaker assignments. */
+    mask = av_channel_layout_subset(&avctx->ch_layout, UINT64_MAX);
+    if (avctx->ch_layout.nb_channels == alac->channels &&
+        av_popcount64(mask) == alac->channels) {
+        av_channel_layout_uninit(&avctx->ch_layout);
+        av_channel_layout_from_mask(&avctx->ch_layout, mask);
+        for (; ch < alac->channels; ch++) {
+            enum AVChannel channel = av_channel_layout_channel_from_index(
+                &ff_alac_ch_layouts[alac->channels - 1],
+                ff_alac_channel_layout_offsets[alac->channels - 1][ch]);
+            int dst = av_channel_layout_index_from_channel(&avctx->ch_layout, channel);
+
+            if (dst < 0 && channel == AV_CHAN_BACK_LEFT)
+                dst = av_channel_layout_index_from_channel(&avctx->ch_layout, AV_CHAN_SIDE_LEFT);
+            if (dst < 0 && channel == AV_CHAN_BACK_RIGHT)
+                dst = av_channel_layout_index_from_channel(&avctx->ch_layout, AV_CHAN_SIDE_RIGHT);
+            if (dst < 0)
+                break;
+            alac->channel_offsets[ch] = dst;
+        }
+    }
+    if (ch < alac->channels) {
+        av_channel_layout_uninit(&avctx->ch_layout);
+        avctx->ch_layout = ff_alac_ch_layouts[alac->channels - 1];
+        memcpy(alac->channel_offsets, ff_alac_channel_layout_offsets[alac->channels - 1],
+               alac->channels);
+    }
 
     if ((ret = allocate_buffers(alac)) < 0) {
         av_log(avctx, AV_LOG_ERROR, "Error allocating buffers\n");
@@ -606,6 +637,9 @@ static av_cold int alac_decode_init(AVCodecContext * avctx)
 static const AVOption options[] = {
     { "extra_bits_bug", "Force non-standard decoding process",
       offsetof(ALACContext, extra_bit_bug), AV_OPT_TYPE_BOOL, { .i64 = 0 },
+      0, 1, AV_OPT_FLAG_AUDIO_PARAM | AV_OPT_FLAG_DECODING_PARAM },
+    { "rice_history_bug", "Emulate the Rice history update of old lavc encoders",
+      offsetof(ALACContext, rice_history_bug), AV_OPT_TYPE_BOOL, { .i64 = 0 },
       0, 1, AV_OPT_FLAG_AUDIO_PARAM | AV_OPT_FLAG_DECODING_PARAM },
     { NULL },
 };

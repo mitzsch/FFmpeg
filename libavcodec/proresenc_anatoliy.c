@@ -444,13 +444,14 @@ static av_always_inline int encode_alpha_slice_data(AVCodecContext *avctx, int8_
     }
 }
 
-static inline void subimage_with_fill_template(const uint16_t *src, unsigned x, unsigned y,
-                                               unsigned stride, unsigned width, unsigned height, uint16_t *dst,
+static inline void subimage_with_fill_template(const uint16_t *src, int x, int y,
+                                               ptrdiff_t stride, unsigned width, unsigned height, uint16_t *dst,
                                                unsigned dst_width, unsigned dst_height, int is_alpha_plane,
                                                int is_interlaced, int is_top_field)
 {
     int box_width = FFMIN(width - x, dst_width);
-    int i, j, src_stride, box_height;
+    int i, j, box_height;
+    ptrdiff_t src_stride;
     uint16_t last_pix, *last_line;
 
     if (!is_interlaced) {
@@ -493,7 +494,7 @@ static inline void subimage_with_fill_template(const uint16_t *src, unsigned x, 
 }
 
 static void subimage_with_fill(const uint16_t *src, unsigned x, unsigned y,
-        unsigned stride, unsigned width, unsigned height, uint16_t *dst,
+        ptrdiff_t stride, unsigned width, unsigned height, uint16_t *dst,
         unsigned dst_width, unsigned dst_height, int is_interlaced, int is_top_field)
 {
     subimage_with_fill_template(src, x, y, stride, width, height, dst, dst_width, dst_height, 0, is_interlaced, is_top_field);
@@ -501,7 +502,7 @@ static void subimage_with_fill(const uint16_t *src, unsigned x, unsigned y,
 
 /* reorganize alpha data and convert 10b -> 16b */
 static void subimage_alpha_with_fill(const uint16_t *src, unsigned x, unsigned y,
-                               unsigned stride, unsigned width, unsigned height, uint16_t *dst,
+                               ptrdiff_t stride, unsigned width, unsigned height, uint16_t *dst,
                                unsigned dst_width, unsigned dst_height, int is_interlaced, int is_top_field)
 {
     subimage_with_fill_template(src, x, y, stride, width, height, dst, dst_width, dst_height, 1, is_interlaced, is_top_field);
@@ -694,6 +695,9 @@ static int prores_encode_frame(AVCodecContext *avctx, AVPacket *pkt,
                                const AVFrame *pict, int *got_packet)
 {
     ProresContext *ctx = avctx->priv_data;
+    enum AVColorPrimaries color_primaries = pict->color_primaries;
+    enum AVColorTransferCharacteristic color_trc = pict->color_trc;
+    enum AVColorSpace colorspace = pict->colorspace;
     int header_size = 148;
     uint8_t *buf;
     int compress_frame_size, pic_size, ret, is_top_field_first = 0;
@@ -733,9 +737,10 @@ static int prores_encode_frame(AVCodecContext *avctx, AVPacket *pkt,
     }
     *buf++ = frame_flags;
     *buf++ = 0; /* reserved */
-    *buf++ = ff_prores_color_primaries(pict->color_primaries);
-    *buf++ = ff_prores_color_trc(pict->color_trc);
-    *buf++ = ff_prores_colorspace(pict->colorspace);
+    ff_mov_csp_translate(&color_primaries, &color_trc, &colorspace, 1);
+    *buf++ = color_primaries;
+    *buf++ = color_trc;
+    *buf++ = colorspace;
     *buf++ = ctx->need_alpha ? 0x2 /* 16-bit alpha */ : 0;
     *buf++ = 0; /* reserved */
     *buf++ = 3; /* luma and chroma matrix present */

@@ -328,10 +328,9 @@ static int update_size(AVCodecContext *avctx, int w, int h)
         ff_vp9dsp_init(&s->dsp, s->s.h.bpp, avctx->flags & AV_CODEC_FLAG_BITEXACT);
         ff_videodsp_init(&s->vdsp, s->s.h.bpp);
         s->last_bpp = s->s.h.bpp;
-        changed = 1;
     }
 
-    return changed;
+    return 1;
 }
 
 static int update_block_buffers(AVCodecContext *avctx)
@@ -820,7 +819,7 @@ static int decode_frame_header(AVCodecContext *avctx,
     }
     s->s.h.tiling.log2_tile_rows = decode012(&s->gb);
     s->s.h.tiling.tile_rows = 1 << s->s.h.tiling.log2_tile_rows;
-    if (s->s.h.tiling.tile_cols != (1 << s->s.h.tiling.log2_tile_cols) || changed) {
+    if (!s->td || s->s.h.tiling.tile_cols != (1 << s->s.h.tiling.log2_tile_cols) || changed) {
         int n_range_coders;
         VPXRangeCoder *rc;
 
@@ -833,7 +832,9 @@ static int decode_frame_header(AVCodecContext *avctx,
         s->s.h.tiling.tile_cols = 1 << s->s.h.tiling.log2_tile_cols;
         s->active_tile_cols = avctx->active_thread_type == FF_THREAD_SLICE ?
                               s->s.h.tiling.tile_cols : 1;
-        vp9_alloc_entries(avctx, s->sb_rows);
+        ret = vp9_alloc_entries(avctx, s->sb_rows);
+        if (ret < 0)
+            return ret;
         if (avctx->active_thread_type == FF_THREAD_SLICE) {
             n_range_coders = 4; // max_tile_rows
         } else {
@@ -1264,7 +1265,7 @@ static void free_buffers(VP9Context *s)
     int i;
 
     av_freep(&s->intra_pred_data[0]);
-    for (i = 0; i < s->active_tile_cols; i++)
+    for (i = 0; s->td && i < s->active_tile_cols; i++)
         vp9_tile_data_free(&s->td[i]);
 }
 
@@ -1611,7 +1612,7 @@ static int vp9_decode_frame(AVCodecContext *avctx, AVFrame *frame,
     const uint8_t *data = pkt->data;
     int size = pkt->size;
     VP9Context *s = avctx->priv_data;
-    int ret, i, j, ref;
+    int ret, i, j, ref, skip;
     CodedBitstreamUnit *unit;
     VP9RawFrame *rf;
 
@@ -1631,6 +1632,14 @@ static int vp9_decode_frame(AVCodecContext *avctx, AVFrame *frame,
 
     unit = &s->current_frag.units[0];
     rf = unit->content;
+
+    skip = avctx->skip_frame >= AVDISCARD_ALL ||
+           (avctx->skip_frame >= AVDISCARD_NONKEY &&
+            (rf->header.show_existing_frame ||
+             rf->header.frame_type != VP9_KEY_FRAME));
+    if (skip && (rf->header.show_existing_frame ||
+                 rf->header.frame_type != VP9_KEY_FRAME))
+        goto skip_frame;
 
     av_refstruct_replace(&s->header_ref, unit->content_ref);
     s->frame_header = &rf->header;
@@ -1663,6 +1672,9 @@ static int vp9_decode_frame(AVCodecContext *avctx, AVFrame *frame,
     }
     data += ret;
     size -= ret;
+
+    if (skip)
+        goto skip_frame;
 
     src = !s->s.h.keyframe && !s->s.h.intraonly && !s->s.h.errorres ?
               &s->s.frames[CUR_FRAME] : &s->s.frames[BLANK_FRAME];
@@ -1739,6 +1751,7 @@ static int vp9_decode_frame(AVCodecContext *avctx, AVFrame *frame,
     s->pass = s->s.frames[CUR_FRAME].uses_2pass =
         avctx->active_thread_type == FF_THREAD_FRAME && s->s.h.refreshctx && !s->s.h.parallelmode;
     if ((ret = update_block_buffers(avctx)) < 0) {
+        vp9_tile_data_free(&s->td[0]);
         av_log(avctx, AV_LOG_ERROR,
                "Failed to allocate block buffers\n");
         goto fail;
@@ -1862,6 +1875,12 @@ finish:
         *got_frame = 1;
     }
 
+    return pkt->size;
+skip_frame:
+    for (i = 0; i < 8; i++)
+        ff_progress_frame_replace(&s->next_refs[i], &s->s.refs[i]);
+    ff_thread_finish_setup(avctx);
+    ff_cbs_fragment_reset(&s->current_frag);
     return pkt->size;
 fail:
     ff_cbs_fragment_reset(&s->current_frag);

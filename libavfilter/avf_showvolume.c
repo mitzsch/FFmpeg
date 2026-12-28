@@ -174,9 +174,9 @@ static int config_input(AVFilterLink *inlink)
     }
 
     if (s->draw_persistent_duration > 0.) {
-        s->persistent_max_frames = (int) FFMAX(av_q2d(s->frame_rate) * s->draw_persistent_duration, 1.);
-        s->max_persistent = av_calloc(inlink->ch_layout.nb_channels * s->persistent_max_frames, sizeof(*s->max_persistent));
-        s->nb_frames_max_display = av_calloc(inlink->ch_layout.nb_channels * s->persistent_max_frames, sizeof(*s->nb_frames_max_display));
+        s->persistent_max_frames = av_clipd(av_q2d(s->frame_rate) * s->draw_persistent_duration, 1, INT_MAX);
+        s->max_persistent = av_calloc(inlink->ch_layout.nb_channels, sizeof(*s->max_persistent));
+        s->nb_frames_max_display = av_calloc(inlink->ch_layout.nb_channels, sizeof(*s->nb_frames_max_display));
         if (!s->max_persistent ||
             !s->nb_frames_max_display)
             return AVERROR(ENOMEM);
@@ -190,6 +190,9 @@ static int config_output(AVFilterLink *outlink)
     ShowVolumeContext *s = outlink->src->priv;
     AVFilterLink *inlink = outlink->src->inputs[0];
     int ch;
+
+    if (inlink->ch_layout.nb_channels > INT_MAX / (s->h + s->b))
+        return AVERROR(EINVAL);
 
     if (s->orientation) {
         outlink->h = s->w;
@@ -231,6 +234,8 @@ static void drawtext(AVFrame *pic, int x, int y, const char *txt, int o)
         int char_y, mask;
 
         if (o) { /* vertical orientation */
+            if (y + i * 10 + 8 > pic->height)
+                break;
             for (char_y = font_height - 1; char_y >= 0; char_y--) {
                 uint8_t *p = pic->data[0] + (y + i * 10) * pic->linesize[0] + x * 4;
                 for (mask = 0x80; mask; mask >>= 1) {
@@ -261,7 +266,7 @@ static void clear_picture(ShowVolumeContext *s, AVFilterLink *outlink)
     for (i = 0; i < outlink->h; i++) {
         uint32_t *dst = (uint32_t *)(s->out->data[0] + i * s->out->linesize[0]);
         for (j = 0; j < outlink->w; j++)
-            AV_WN32A(dst + j, bg);
+            AV_WL32A(dst + j, bg);
     }
 }
 
@@ -362,7 +367,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *insamples)
             for (j = s->w - 1; j >= max_draw; j--) {
                 uint8_t *dst = s->out->data[0] + j * s->out->linesize[0] + c * (s->b + s->h) * 4;
                 for (k = 0; k < s->h; k++) {
-                    AV_WN32A(&dst[k * 4], lut[s->w - j - 1]);
+                    AV_WL32A(&dst[k * 4], lut[s->w - j - 1]);
                 }
                 if (j & step)
                     j -= step;
@@ -391,7 +396,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *insamples)
                 uint8_t *dst = s->out->data[0] + (c * s->h + c * s->b + j) * s->out->linesize[0];
 
                 for (k = 0; k < max_draw; k++) {
-                    AV_WN32A(dst + k * 4, lut[k]);
+                    AV_WL32A(dst + k * 4, lut[k]);
                     if (k & step)
                         k += step;
                 }
