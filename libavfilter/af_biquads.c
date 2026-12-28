@@ -350,28 +350,29 @@ static void biquad_tdi_## name (BiquadsContext *s,                            \
     ftype s4 = fcache[3];                                                     \
     ftype wet = s->mix;                                                       \
     ftype dry = 1. - wet;                                                     \
-    ftype in, out;                                                            \
+    ftype in, w, out;                                                         \
                                                                               \
     for (int i = 0; i < len; i++) {                                           \
         ftype t1, t2, t3, t4;                                                 \
-        in = ibuf[i] + s1;                                                    \
-        t1 = in * a1 + s2;                                                    \
-        t2 = in * a2;                                                         \
-        t3 = in * b1 + s4;                                                    \
-        t4 = in * b2;                                                         \
-        out = b0 * in + s3;                                                   \
+        in = *ibuf++;                                                         \
+        w = in + s1;                                                          \
+        t1 = w * a1 + s2;                                                     \
+        t2 = w * a2;                                                          \
+        t3 = w * b1 + s4;                                                     \
+        t4 = w * b2;                                                          \
+        out = b0 * w + s3;                                                    \
         out = out * wet + in * dry;                                           \
         s1 = t1; s2 = t2; s3 = t3; s4 = t4;                                   \
         if (disabled) {                                                       \
-            obuf[i] = in;                                                     \
+            *obuf++ = in;                                                     \
         } else if (need_clipping && out < min) {                              \
             (*clippings)++;                                                   \
-            obuf[i] = min;                                                    \
+            *obuf++ = min;                                                    \
         } else if (need_clipping && out > max) {                              \
             (*clippings)++;                                                   \
-            obuf[i] = max;                                                    \
+            *obuf++ = max;                                                    \
         } else {                                                              \
-            obuf[i] = out;                                                    \
+            *obuf++ = out;                                                    \
         }                                                                     \
     }                                                                         \
                                                                               \
@@ -1272,16 +1273,14 @@ static int filter_channel(AVFilterContext *ctx, void *arg, int jobnr, int nb_job
                    0, (s->block_samples - buf->nb_samples) * s->block_align);
             s->filter(s, s->block[0]->extended_data[ch], s->block[1]->extended_data[ch], s->block_samples,
                       s->cache[0]->extended_data[ch], s->clip+ch, ctx->is_disabled);
-            av_samples_copy(s->cache[1]->extended_data, s->cache[0]->extended_data, 0, 0,
-                            s->cache[0]->nb_samples, s->cache[0]->ch_layout.nb_channels,
-                            s->cache[0]->format);
+            memcpy(s->cache[1]->extended_data[ch], s->cache[0]->extended_data[ch],
+                   s->cache[0]->nb_samples * s->block_align);
             s->filter(s, s->block[0]->extended_data[ch] + s->block_samples * s->block_align,
                       s->block[1]->extended_data[ch] + s->block_samples * s->block_align,
                       s->block_samples, s->cache[1]->extended_data[ch], s->clip+ch,
                       ctx->is_disabled);
             reverse_samples(s->block[2], s->block[1], ch, 0, 0, 2 * s->block_samples);
-            av_samples_set_silence(s->cache[1]->extended_data, 0, s->cache[1]->nb_samples,
-                                   s->cache[1]->ch_layout.nb_channels, s->cache[1]->format);
+            memset(s->cache[1]->extended_data[ch], 0, s->cache[1]->nb_samples * s->block_align);
             s->filter(s, s->block[2]->extended_data[ch], s->block[2]->extended_data[ch], 2 * s->block_samples,
                       s->cache[1]->extended_data[ch], s->clip+ch, ctx->is_disabled);
             reverse_samples(s->block[1], s->block[2], ch, 0, 0, 2 * s->block_samples);
@@ -1312,9 +1311,14 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *buf, int eof)
         av_frame_free(&buf);
         return ret;
     }
-    if (strcmp(s->ch_layout_str, "all"))
-        av_channel_layout_from_string(&s->ch_layout,
-                                      s->ch_layout_str);
+    if (strcmp(s->ch_layout_str, "all")) {
+        ret = av_channel_layout_from_string(&s->ch_layout,
+                                            s->ch_layout_str);
+        if (ret < 0) {
+            av_frame_free(&buf);
+            return ret;
+        }
+    }
 
     if (av_frame_is_writable(buf) && s->block_samples == 0) {
         out_buf = buf;
@@ -1415,6 +1419,15 @@ static int process_command(AVFilterContext *ctx, const char *cmd, const char *ar
 {
     AVFilterLink *outlink = ctx->outputs[0];
     int ret;
+
+    if ((!strcmp(cmd, "channels") || !strcmp(cmd, "c")) && strcmp(args, "all")) {
+        AVChannelLayout layout = { 0 };
+
+        ret = av_channel_layout_from_string(&layout, args);
+        if (ret < 0)
+            return ret;
+        av_channel_layout_uninit(&layout);
+    }
 
     ret = ff_filter_process_command(ctx, cmd, args, res, res_len, flags);
     if (ret < 0)

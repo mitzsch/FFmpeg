@@ -25,7 +25,6 @@
 #include "config_components.h"
 
 #include "libavutil/avassert.h"
-#include "libavutil/emms.h"
 #include "libavutil/imgutils.h"
 #include "libavutil/internal.h"
 #include "libavutil/video_enc_params.h"
@@ -98,6 +97,7 @@ av_cold int ff_mpv_decode_init(MpegEncContext *s, AVCodecContext *avctx)
     /* convert fourcc to upper case */
     s->codec_tag       = ff_toupper4(avctx->codec_tag);
 
+    avctx->bits_per_raw_sample = 0;
     ff_mpv_idct_init(s);
 
     ff_h264chroma_init(&s->h264chroma, 8); //for lowres
@@ -155,16 +155,37 @@ int ff_mpeg_update_thread_context(AVCodecContext *dst,
     s->workaround_bugs      = s1->workaround_bugs;
 
     // MPEG-4 timing info
-    memcpy(&s->last_time_base, &s1->last_time_base,
-           (char *) &s1->pb_field_time + sizeof(s1->pb_field_time) -
-           (char *) &s1->last_time_base);
+    s->last_time_base  = s1->last_time_base;
+    s->time_base       = s1->time_base;
+    s->time            = s1->time;
+    s->last_non_b_time = s1->last_non_b_time;
+    s->pp_time         = s1->pp_time;
+    s->pb_time         = s1->pb_time;
+    s->pp_field_time   = s1->pp_field_time;
+    s->pb_field_time   = s1->pb_field_time;
 
     // B-frame info
     s->low_delay    = s1->low_delay;
 
     // MPEG-2/interlacing info
-    memcpy(&s->progressive_sequence, &s1->progressive_sequence,
-           (char *) &s1->first_field + sizeof(s1->first_field) - (char *) &s1->progressive_sequence);
+    s->progressive_sequence       = s1->progressive_sequence;
+    memcpy(s->mpeg_f_code, s1->mpeg_f_code, sizeof(s->mpeg_f_code));
+    s->picture_structure          = s1->picture_structure;
+    s->intra_dc_precision         = s1->intra_dc_precision;
+    s->frame_pred_frame_dct       = s1->frame_pred_frame_dct;
+    s->top_field_first            = s1->top_field_first;
+    s->concealment_motion_vectors = s1->concealment_motion_vectors;
+    s->q_scale_type               = s1->q_scale_type;
+    s->intra_vlc_format           = s1->intra_vlc_format;
+    s->alternate_scan             = s1->alternate_scan;
+    s->repeat_first_field         = s1->repeat_first_field;
+    s->chroma_420_type            = s1->chroma_420_type;
+    s->chroma_format              = s1->chroma_format;
+    s->chroma_x_shift             = s1->chroma_x_shift;
+    s->chroma_y_shift             = s1->chroma_y_shift;
+    s->progressive_frame          = s1->progressive_frame;
+    memcpy(s->full_pel, s1->full_pel, sizeof(s->full_pel));
+    s->first_field                = s1->first_field;
 
     return ret;
 }
@@ -289,27 +310,30 @@ static int av_cold alloc_dummy_frame(MpegEncContext *s, MPVWorkPicture *dst)
     return 0;
 }
 
-static void color_frame(AVFrame *frame, int luma)
+static void color_frame(const MpegEncContext *s, AVFrame *frame, int luma)
 {
+    int width  = s->mb_width  * (16 >> s->avctx->lowres);
+    int height = s->mb_height * (16 >> s->avctx->lowres);
     int h_chroma_shift, v_chroma_shift;
 
-    for (int i = 0; i < frame->height; i++)
-        memset(frame->data[0] + frame->linesize[0] * i, luma, frame->width);
+    for (int i = 0; i < height; i++)
+        memset(frame->data[0] + frame->linesize[0] * i, luma, width);
 
     if (!frame->data[1])
         return;
     av_pix_fmt_get_chroma_sub_sample(frame->format, &h_chroma_shift, &v_chroma_shift);
-    for (int i = 0; i < AV_CEIL_RSHIFT(frame->height, v_chroma_shift); i++) {
+    for (int i = 0; i < AV_CEIL_RSHIFT(height, v_chroma_shift); i++) {
         memset(frame->data[1] + frame->linesize[1] * i,
-               0x80, AV_CEIL_RSHIFT(frame->width, h_chroma_shift));
+               0x80, AV_CEIL_RSHIFT(width, h_chroma_shift));
         memset(frame->data[2] + frame->linesize[2] * i,
-               0x80, AV_CEIL_RSHIFT(frame->width, h_chroma_shift));
+               0x80, AV_CEIL_RSHIFT(width, h_chroma_shift));
     }
 }
 
 int ff_mpv_alloc_dummy_frames(MpegEncContext *s)
 {
     AVCodecContext *avctx = s->avctx;
+    int luma_val = s->codec_id == AV_CODEC_ID_FLV1 || s->codec_id == AV_CODEC_ID_H263 ? 16 : 0x80;
     int ret;
 
     av_assert1(!s->last_pic.ptr || s->last_pic.ptr->f->buf[0]);
@@ -328,16 +352,17 @@ int ff_mpv_alloc_dummy_frames(MpegEncContext *s)
         if (ret < 0)
             return ret;
 
-        if (!avctx->hwaccel) {
-            int luma_val = s->codec_id == AV_CODEC_ID_FLV1 || s->codec_id == AV_CODEC_ID_H263 ? 16 : 0x80;
-            color_frame(s->last_pic.ptr->f, luma_val);
-        }
+        if (!avctx->hwaccel)
+            color_frame(s, s->last_pic.ptr->f, luma_val);
     }
     if (!s->next_pic.ptr && s->pict_type == AV_PICTURE_TYPE_B) {
         /* Allocate a dummy frame */
         ret = alloc_dummy_frame(s, &s->next_pic);
         if (ret < 0)
             return ret;
+
+        if (!avctx->hwaccel)
+            color_frame(s, s->next_pic.ptr->f, luma_val);
     }
 
     av_assert0(s->pict_type == AV_PICTURE_TYPE_I || (s->last_pic.ptr &&
@@ -395,7 +420,7 @@ int ff_mpv_frame_start(MpegEncContext *s, AVCodecContext *avctx)
         return ret;
 
     if (s->avctx->debug & FF_DEBUG_NOMC)
-        color_frame(s->cur_pic.ptr->f, 0x80);
+        color_frame(s, s->cur_pic.ptr->f, 0x80);
 
     return 0;
 }
@@ -403,8 +428,6 @@ int ff_mpv_frame_start(MpegEncContext *s, AVCodecContext *avctx)
 /* called after a frame has been decoded. */
 void ff_mpv_frame_end(MpegEncContext *s)
 {
-    emms_c();
-
     if (s->cur_pic.reference)
         ff_thread_progress_report(&s->cur_pic.ptr->progress, INT_MAX);
 }

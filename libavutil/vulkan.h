@@ -287,6 +287,9 @@ typedef struct FFVkExecPool {
     /* Registered shaders' data */
     FFVulkanShaderData reg_shd[FF_VK_MAX_SHADERS];
     int nb_reg_shd;
+
+    /* Frames context the pool belongs to, if any */
+    const AVHWFramesContext *owner;
 } FFVkExecPool;
 
 typedef struct FFVulkanContext {
@@ -361,6 +364,21 @@ static inline int ff_vk_count_images(AVVkFrame *f)
         cnt++;
 
     return cnt;
+}
+
+/**
+ * If new_qf is VK_QUEUE_FAMILY_IGNORED and src_qf is a local queue family,
+ * return src_qf to keep the current owner. Otherwise return new_qf.
+ */
+static inline uint32_t ff_vk_barrier_dst_qf(uint32_t src_qf, uint32_t new_qf)
+{
+    if (new_qf == VK_QUEUE_FAMILY_IGNORED &&
+        src_qf != VK_QUEUE_FAMILY_IGNORED &&
+        src_qf != VK_QUEUE_FAMILY_EXTERNAL &&
+        src_qf != VK_QUEUE_FAMILY_FOREIGN_EXT)
+        return src_qf;
+
+    return new_qf;
 }
 
 static inline const void *ff_vk_find_struct(const void *chain, VkStructureType stype)

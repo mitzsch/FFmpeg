@@ -26,12 +26,14 @@
 #include "libavutil/mem.h"
 #include "libavutil/imgutils.h"
 #include "libavutil/pixdesc.h"
+#include "libavutil/stereo3d.h"
 #include "libavutil/time.h"
 
 #include "AMF/components/VideoDecoderUVD.h"
 #include "libavutil/hwcontext_amf.h"
 #include "libavutil/hwcontext_amf_internal.h"
 #include "scale_eval.h"
+#include "transpose.h"
 
 #if CONFIG_DXVA2
 #include <d3d9.h>
@@ -41,6 +43,12 @@
 #include <d3d11.h>
 #include "libavutil/hwcontext_d3d11va.h"
 #endif
+
+typedef struct AMFPendingProps {
+    AVFrame *frame;
+    enum AVColorPrimaries in_primaries;
+    enum AVColorTransferCharacteristic in_trc;
+} AMFPendingProps;
 
 int amf_filter_init(AVFilterContext *avctx)
 {
@@ -78,9 +86,9 @@ void amf_filter_uninit(AVFilterContext *avctx)
     }
 
     if (ctx->pending) {
-        AVFrame *props;
+        AMFPendingProps props;
         while (av_fifo_read(ctx->pending, &props, 1) >= 0)
-            av_frame_free(&props);
+            av_frame_free(&props.frame);
         av_fifo_freep2(&ctx->pending);
     }
 
@@ -96,21 +104,174 @@ void amf_filter_uninit(AVFilterContext *avctx)
     av_buffer_unref(&ctx->hwframes_out_ref);
 }
 
-static int amf_queue_props(AVFilterContext *avctx, const AVFrame *in)
+static AVRational amf_output_sar(AMFFilterContext *ctx, AVRational in_wh,
+                                 AVFilterLink *outlink, AVRational sar)
+{
+    AVRational out_hw = { outlink->h, outlink->w };
+
+    if (ctx->reset_sar)
+        return (AVRational){1, 1};
+    int quarter_turn = ctx->transpose == TRANSPOSE_CLOCK ||
+                       ctx->transpose == TRANSPOSE_CCLOCK;
+
+    if (!sar.num)
+        return sar;
+    if (ctx->keep_ratio)
+        return quarter_turn ? av_inv_q(sar) : sar;
+    if (quarter_turn)
+        return av_div_q(av_div_q(out_hw, in_wh), sar);
+    return av_mul_q(av_mul_q(out_hw, in_wh), sar);
+}
+
+static enum AVChromaLocation amf_transpose_chroma_location(enum AVChromaLocation loc,
+                                                    int transpose)
+{
+    int x, y;
+
+    if (av_chroma_location_enum_to_pos(&x, &y, loc) < 0)
+        return loc;
+    if (transpose == TRANSPOSE_CLOCK)
+        return av_chroma_location_pos_to_enum(256 - y, x);
+    if (transpose == TRANSPOSE_CCLOCK)
+        return av_chroma_location_pos_to_enum(y, 256 - x);
+    return av_chroma_location_pos_to_enum(256 - x, 256 - y);
+}
+
+static int amf_transpose_stereo3d(AVFrameSideData ***sd, int *nb_sd, int transpose,
+                                  int clear_h)
+{
+    AVFrameSideData *entry = NULL;
+    AVStereo3D *stereo;
+    int quarter_turn = transpose != TRANSPOSE_REVERSAL;
+    int spatial_packing, ret;
+
+    for (int i = 0; i < *nb_sd; i++)
+        if ((*sd)[i]->type == AV_FRAME_DATA_STEREO3D)
+            entry = (*sd)[i];
+    if (!entry)
+        return 0;
+    stereo = (AVStereo3D *)entry->data;
+    spatial_packing = stereo->type == AV_STEREO3D_SIDEBYSIDE ||
+                      stereo->type == AV_STEREO3D_TOPBOTTOM;
+    if (!spatial_packing) {
+        if (stereo->type != AV_STEREO3D_2D &&
+            stereo->type != AV_STEREO3D_FRAMESEQUENCE &&
+            stereo->type != AV_STEREO3D_UNSPEC) {
+            av_frame_side_data_remove(sd, nb_sd, AV_FRAME_DATA_STEREO3D);
+            return 0;
+        }
+        if (!stereo->horizontal_disparity_adjustment.num &&
+            !(clear_h && stereo->horizontal_field_of_view.num))
+            return 0;
+    }
+
+    ret = av_buffer_make_writable(&entry->buf);
+    if (ret < 0)
+        return ret;
+    entry->data = entry->buf->data;
+    stereo = (AVStereo3D *)entry->data;
+    if (spatial_packing) {
+        if (!quarter_turn ||
+            (transpose == TRANSPOSE_CLOCK) == (stereo->type == AV_STEREO3D_TOPBOTTOM))
+            stereo->flags ^= AV_STEREO3D_FLAG_INVERT;
+        if (quarter_turn)
+            stereo->type = stereo->type == AV_STEREO3D_SIDEBYSIDE ? AV_STEREO3D_TOPBOTTOM
+                                                                 : AV_STEREO3D_SIDEBYSIDE;
+    }
+    if (clear_h) {
+        stereo->horizontal_disparity_adjustment = (AVRational){ 0, 1 };
+        stereo->horizontal_field_of_view        = (AVRational){ 0, 1 };
+    } else if (stereo->horizontal_disparity_adjustment.num) {
+        stereo->horizontal_disparity_adjustment =
+            av_mul_q(stereo->horizontal_disparity_adjustment, (AVRational){ -1, 1 });
+    }
+    return 0;
+}
+
+static void amf_keep_ratio_rect(int in_w, int in_h, int out_w, int out_h, int subsampled,
+                                int *x, int *y, int *w, int *h)
+{
+    *x = *y = 0;
+    *w = out_w;
+    *h = out_h;
+    if (!subsampled) {
+        if ((int64_t)out_w * in_h <= (int64_t)out_h * in_w) {
+            *h = av_rescale_rnd(out_w, in_h, in_w, AV_ROUND_DOWN);
+            *y = (out_h - *h) >> 1;
+        } else {
+            *w = av_rescale_rnd(out_h, in_w, in_h, AV_ROUND_DOWN);
+            *x = (out_w - *w) >> 1;
+        }
+    } else if ((int64_t)FFALIGN(out_w, 2) * in_h <= (int64_t)FFALIGN(out_h, 2) * in_w) {
+        *w = FFALIGN(out_w, 2);
+        *h = 2 * av_rescale(*w, in_h, 2LL * in_w);
+        *y = FFMAX(FFALIGN((out_h - *h + 1) >> 1, 2), 0);
+    } else {
+        *h = FFALIGN(out_h, 2);
+        *w = 2 * av_rescale(*h, in_w, 2LL * in_h);
+        *x = FFMAX(FFALIGN((out_w - *w + 1) >> 1, 2), 0);
+    }
+}
+
+static int64_t amf_surface_color(AMFSurface *surface, const wchar_t *name)
+{
+    AMFVariantStruct var = { 0 };
+    int64_t value = -1;
+
+    if (surface->pVtbl->GetProperty(surface, name, &var) == AMF_OK &&
+        var.type == AMF_VARIANT_INT64)
+        value = var.int64Value;
+    AMFVariantClear(&var);
+    return value;
+}
+
+static void amf_surface_colors(const AMFFilterContext *ctx, AMFPendingProps *props,
+                               AMFSurface *surface)
+{
+    int64_t trc = -1;
+    int64_t primaries = -1;
+
+    if (ctx->in_trc == AMF_COLOR_TRANSFER_CHARACTERISTIC_UNDEFINED)
+        trc = amf_surface_color(surface, AMF_VIDEO_DECODER_COLOR_TRANSFER_CHARACTERISTIC);
+    if (ctx->out_primaries != AMF_COLOR_PRIMARIES_UNDEFINED &&
+        ctx->in_primaries == AMF_COLOR_PRIMARIES_UNDEFINED)
+        primaries = amf_surface_color(surface, AMF_VIDEO_DECODER_COLOR_PRIMARIES);
+
+    if (trc > AMF_COLOR_TRANSFER_CHARACTERISTIC_UNDEFINED &&
+        trc != AMF_COLOR_TRANSFER_CHARACTERISTIC_UNSPECIFIED &&
+        trc != AMF_COLOR_TRANSFER_CHARACTERISTIC_RESERVED &&
+        trc < AVCOL_TRC_NB && av_color_transfer_name(trc))
+        props->in_trc = trc;
+    if (primaries > AMF_COLOR_PRIMARIES_UNDEFINED &&
+        primaries != AMF_COLOR_PRIMARIES_UNSPECIFIED &&
+        primaries != AMF_COLOR_PRIMARIES_RESERVED &&
+        primaries < AVCOL_PRI_NB && av_color_primaries_name(primaries))
+        props->in_primaries = primaries;
+}
+
+static int amf_queue_props(AVFilterContext *avctx, const AVFrame *in, AMFSurface *surface)
 {
     AMFFilterContext *ctx = avctx->priv;
-    AVFrame *props = av_frame_alloc();
+    AMFPendingProps props = {
+        .frame = av_frame_alloc(),
+        .in_primaries = in->color_primaries,
+        .in_trc = in->color_trc,
+    };
     int ret;
 
-    if (!props)
+    if (!props.frame)
         return AVERROR(ENOMEM);
-    props->width  = in->width;
-    props->height = in->height;
-    ret = av_frame_copy_props(props, in);
-    if (ret >= 0)
+    props.frame->width  = in->width;
+    props.frame->height = in->height;
+    ret = av_frame_copy_props(props.frame, in);
+    if (ret >= 0) {
+        if (ctx->out_primaries != AMF_COLOR_PRIMARIES_UNDEFINED ||
+            ctx->out_trc != AMF_COLOR_TRANSFER_CHARACTERISTIC_UNDEFINED)
+            amf_surface_colors(ctx, &props, surface);
         ret = av_fifo_write(ctx->pending, &props, 1);
+    }
     if (ret < 0)
-        av_frame_free(&props);
+        av_frame_free(&props.frame);
     return ret;
 }
 
@@ -133,18 +294,38 @@ static int amf_receive_surface(AVFilterContext *avctx, AMFComponent *component, 
     return 1;
 }
 
+static int amf_rotation_resamples(AMFFilterContext *ctx, AVFilterLink *inlink,
+                                  AVFilterLink *outlink, AVRational in_wh)
+{
+    const AVHWFramesContext *frames = (AVHWFramesContext *)ctx->hwframes_out_ref->data;
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(amf_inlink_sw_format(inlink));
+    int quarter_turn = ctx->transpose != TRANSPOSE_REVERSAL;
+
+    return frames->sw_format != amf_inlink_sw_format(inlink) ||
+           (in_wh.num & ((1 << desc->log2_chroma_w) - 1)) ||
+           (in_wh.den & ((1 << desc->log2_chroma_h) - 1)) ||
+           outlink->w != (quarter_turn ? in_wh.den : in_wh.num) ||
+           outlink->h != (quarter_turn ? in_wh.num : in_wh.den);
+}
+
 static int amf_deliver_output(AVFilterContext *avctx)
 {
+    AVFilterLink                 *inlink = avctx->inputs[0];
     AMFFilterContext             *ctx = avctx->priv;
     AVFilterLink             *outlink = avctx->outputs[0];
     AMFSurface *surface;
-    AVFrame *props, *out;
+    AVFrame *out;
     enum AVColorSpace out_colorspace;
     enum AVColorRange out_color_range;
+    enum AVColorPrimaries in_primaries;
+    enum AVColorTransferCharacteristic in_trc;
     int64_t pts;
-    int ret, count = 0;
+    int ret, last_row, h_cropped, convert, count = 0;
 
     while ((ret = amf_receive_surface(avctx, ctx->component, &surface)) > 0) {
+        AVRational in_wh = { inlink->w, inlink->h };
+        AMFPendingProps props = { 0 };
+
         pts = surface->pVtbl->GetPts(surface);
         out = amf_amfsurface_to_avframe(avctx, surface);
         if (!out)
@@ -153,26 +334,89 @@ static int amf_deliver_output(AVFilterContext *avctx)
         if (ctx->outputs_per_input > 1) {
             while (av_fifo_can_read(ctx->pending) > 1) {
                 av_fifo_peek(ctx->pending, &props, 1, 1);
-                if (props->pts > pts)
+                if (props.frame->pts > pts)
                     break;
                 av_fifo_read(ctx->pending, &props, 1);
-                av_frame_free(&props);
+                av_frame_free(&props.frame);
             }
-            props = NULL;
             if (av_fifo_can_read(ctx->pending))
                 av_fifo_peek(ctx->pending, &props, 1, 0);
-            ret = props ? av_frame_copy_props(out, props) : 0;
         } else {
-            props = NULL;
             av_fifo_read(ctx->pending, &props, 1);
-            ret = props ? av_frame_copy_props(out, props) : 0;
-            av_frame_free(&props);
+        }
+        ret = 0;
+        in_primaries = out->color_primaries;
+        in_trc = out->color_trc;
+        if (props.frame) {
+            ret = av_frame_copy_props(out, props.frame);
+            in_primaries = props.in_primaries;
+            in_trc = props.in_trc;
+            if (ctx->outputs_per_input <= 1)
+                av_frame_free(&props.frame);
         }
         if (ret < 0) {
             av_frame_free(&out);
             return ret;
         }
         out->pts = pts;
+        last_row = inlink->h - 1;
+        h_cropped = 0;
+        if (ctx->apply_crop) {
+            last_row -= out->crop_bottom;
+            h_cropped = out->crop_left || out->crop_right;
+        }
+        if (ctx->apply_crop &&
+            (out->crop_left || out->crop_right || out->crop_top || out->crop_bottom)) {
+            in_wh.num -= out->crop_left + out->crop_right;
+            in_wh.den -= out->crop_top  + out->crop_bottom;
+            out->crop_left = out->crop_right = out->crop_top = out->crop_bottom = 0;
+            av_frame_side_data_remove_by_props(&out->side_data, &out->nb_side_data,
+                                               AV_SIDE_DATA_PROP_SIZE_DEPENDENT);
+        } else if (!ctx->apply_crop &&
+                   (out->crop_left || out->crop_right || out->crop_top || out->crop_bottom)) {
+            const AVHWFramesContext *frames = (AVHWFramesContext *)ctx->hwframes_out_ref->data;
+            const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(frames->sw_format);
+            int subsampled = desc->log2_chroma_w || desc->log2_chroma_h;
+            int x = 0, y = 0, w = outlink->w, h = outlink->h;
+
+            if (ctx->keep_ratio) {
+                amf_keep_ratio_rect(inlink->w, inlink->h, outlink->w, outlink->h,
+                                    subsampled, &x, &y, &w, &h);
+            } else if (subsampled) {
+                w = FFALIGN(w, 2);
+                h = FFALIGN(h, 2);
+            }
+            out->crop_left   = x + av_rescale(out->crop_left,   w, inlink->w);
+            out->crop_right  = FFMAX(outlink->w - x - w + av_rescale(out->crop_right,  w, inlink->w), 0);
+            out->crop_top    = y + av_rescale(out->crop_top,    h, inlink->h);
+            out->crop_bottom = FFMAX(outlink->h - y - h + av_rescale(out->crop_bottom, h, inlink->h), 0);
+            out->crop_left   = FFMIN(out->crop_left, outlink->w - out->crop_right  - 1);
+            out->crop_top    = FFMIN(out->crop_top,  outlink->h - out->crop_bottom - 1);
+        }
+        out->sample_aspect_ratio = amf_output_sar(ctx, in_wh, outlink,
+                                                out->sample_aspect_ratio);
+        if (ctx->transpose > 0 || outlink->w != inlink->w || outlink->h != inlink->h)
+            av_frame_side_data_remove_by_props(&out->side_data, &out->nb_side_data,
+                                               AV_SIDE_DATA_PROP_SIZE_DEPENDENT);
+        if (ctx->transpose > 0) {
+            ret = amf_transpose_stereo3d(&out->side_data, &out->nb_side_data, ctx->transpose,
+                                         ctx->transpose != TRANSPOSE_REVERSAL || h_cropped);
+            if (ret < 0) {
+                av_frame_free(&out);
+                return ret;
+            }
+            if (!amf_rotation_resamples(ctx, inlink, outlink, in_wh))
+                out->chroma_location = amf_transpose_chroma_location(out->chroma_location,
+                                                                     ctx->transpose);
+            else
+                out->chroma_location = AVCHROMA_LOC_UNSPECIFIED;
+            if (ctx->transpose != TRANSPOSE_REVERSAL) {
+                out->flags &= ~(AV_FRAME_FLAG_INTERLACED | AV_FRAME_FLAG_TOP_FIELD_FIRST);
+                if (out->repeat_pict == 1)
+                    out->repeat_pict = 0;
+            } else if ((out->flags & AV_FRAME_FLAG_INTERLACED) && (last_row & 1))
+                out->flags ^= AV_FRAME_FLAG_TOP_FIELD_FIRST;
+        }
         if (ctx->outputs_per_input > 1)
             out->duration /= ctx->outputs_per_input;
 
@@ -208,11 +452,43 @@ static int amf_deliver_output(AVFilterContext *avctx)
         if (ctx->out_color_range != AMF_COLOR_RANGE_UNDEFINED)
             out->color_range = out_color_range;
 
+        if (ctx->in_primaries != AMF_COLOR_PRIMARIES_UNDEFINED)
+            in_primaries = ctx->in_primaries;
+        if (ctx->in_trc != AMF_COLOR_TRANSFER_CHARACTERISTIC_UNDEFINED)
+            in_trc = ctx->in_trc;
+        convert = (ctx->out_primaries != AMF_COLOR_PRIMARIES_UNDEFINED &&
+                   ctx->out_primaries != in_primaries) ||
+                  (ctx->out_trc != AMF_COLOR_TRANSFER_CHARACTERISTIC_UNDEFINED &&
+                   ctx->out_trc != in_trc);
         if (ctx->out_primaries != AMF_COLOR_PRIMARIES_UNDEFINED)
             out->color_primaries = ctx->out_primaries;
 
         if (ctx->out_trc != AMF_COLOR_TRANSFER_CHARACTERISTIC_UNDEFINED)
             out->color_trc = ctx->out_trc;
+
+        if (convert) {
+            const AVHWFramesContext *hwfc = out->hw_frames_ctx ?
+                (const AVHWFramesContext *)out->hw_frames_ctx->data : NULL;
+            enum AVPixelFormat fmt = hwfc ? hwfc->sw_format : out->format;
+            enum AVPixelFormat in_fmt = amf_inlink_sw_format(inlink);
+            int known = (ctx->out_primaries != AMF_COLOR_PRIMARIES_UNDEFINED &&
+                         in_primaries != AVCOL_PRI_UNSPECIFIED &&
+                         ctx->out_primaries != in_primaries) ||
+                        (ctx->out_trc != AMF_COLOR_TRANSFER_CHARACTERISTIC_UNDEFINED &&
+                         in_trc != AVCOL_TRC_UNSPECIFIED &&
+                         ctx->out_trc != in_trc);
+
+            // TODO: remove once GPUOpen-LibrariesAndSDKs/AMF#650 is fixed
+            if (known && (fmt == AV_PIX_FMT_P010) == (in_fmt == AV_PIX_FMT_P010)) {
+                av_log(avctx, AV_LOG_ERROR, "Converting the primaries or transfer characteristics "
+                       "from %s to %s is not supported by the AMF runtime\n",
+                       av_get_pix_fmt_name(in_fmt), av_get_pix_fmt_name(fmt));
+                av_frame_free(&out);
+                return AVERROR(ENOSYS);
+            }
+            av_frame_side_data_remove_by_props(&out->side_data, &out->nb_side_data,
+                                               AV_SIDE_DATA_PROP_COLOR_DEPENDENT);
+        }
 
         if (ctx->pre_converter)
             out->colorspace = AVCOL_SPC_RGB;
@@ -284,6 +560,39 @@ static int amf_drain_component(AVFilterContext *avctx, AMFComponent *component,
     return ret == AVERROR_EOF ? 0 : ret;
 }
 
+static int amf_crop_is_valid(const AVFrame *frame)
+{
+    return frame->crop_right  < frame->width &&
+           frame->crop_left   < frame->width  - frame->crop_right &&
+           frame->crop_bottom < frame->height &&
+           frame->crop_top    < frame->height - frame->crop_bottom;
+}
+
+static int amf_align_crop(AVFilterContext *avctx, AVFrame *frame)
+{
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(amf_inlink_sw_format(avctx->inputs[0]));
+    size_t mask_w, mask_h, w, h;
+
+    if (!desc || !(frame->crop_left || frame->crop_right ||
+                   frame->crop_top  || frame->crop_bottom) ||
+        !amf_crop_is_valid(frame))
+        return 0;
+    mask_w = (1 << desc->log2_chroma_w) - 1;
+    mask_h = (1 << desc->log2_chroma_h) - 1;
+    w = (frame->width  - frame->crop_right  - frame->crop_left) & ~mask_w;
+    h = (frame->height - frame->crop_bottom - frame->crop_top)  & ~mask_h;
+    if (!w || !h) {
+        av_log(avctx, AV_LOG_ERROR, "The crop is smaller than a chroma sample of %s\n",
+               desc->name);
+        return AVERROR(EINVAL);
+    }
+    frame->crop_left  &= ~mask_w;
+    frame->crop_top   &= ~mask_h;
+    frame->crop_right  = frame->width  - frame->crop_left - w;
+    frame->crop_bottom = frame->height - frame->crop_top  - h;
+    return 0;
+}
+
 int amf_filter_filter_frame(AVFilterLink *inlink, AVFrame *in)
 {
     AVFilterContext             *avctx = inlink->dst;
@@ -296,11 +605,16 @@ int amf_filter_filter_frame(AVFilterLink *inlink, AVFrame *in)
         return AVERROR(EINVAL);
     }
 
+    if (ctx->apply_crop) {
+        ret = amf_align_crop(avctx, in);
+        if (ret < 0)
+            goto fail;
+    }
     ret = amf_avframe_to_amfsurface(avctx, in, &surface_in);
     if (ret < 0)
         goto fail;
 
-    ret = amf_queue_props(avctx, in);
+    ret = amf_queue_props(avctx, in, surface_in);
     if (ret < 0) {
         surface_in->pVtbl->Release(surface_in);
         goto fail;
@@ -482,6 +796,19 @@ enum AVPixelFormat amf_inlink_sw_format(AVFilterLink *inlink)
     return inlink->format;
 }
 
+int amf_check_input_size(AVFilterContext *avctx, enum AVPixelFormat format, int width, int height)
+{
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(format);
+
+    // TODO: remove once GPUOpen-LibrariesAndSDKs/AMF#649 is fixed
+    if ((width & ((1 << desc->log2_chroma_w) - 1)) || (height & ((1 << desc->log2_chroma_h) - 1))) {
+        av_log(avctx, AV_LOG_ERROR, "This filter does not support %s input of odd size %dx%d.\n",
+               desc->name, width, height);
+        return AVERROR(EINVAL);
+    }
+    return 0;
+}
+
 int amf_init_filter_config(AVFilterLink *outlink, enum AVPixelFormat *in_format)
 {
     int err;
@@ -517,8 +844,11 @@ int amf_init_filter_config(AVFilterLink *outlink, enum AVPixelFormat *in_format)
     if (err < 0)
         return err;
 
+    if (ctx->transpose == TRANSPOSE_CLOCK || ctx->transpose == TRANSPOSE_CCLOCK)
+        FFSWAP(int, ctx->width, ctx->height);
+
     if (!ctx->pending) {
-        ctx->pending = av_fifo_alloc2(1, sizeof(AVFrame*), AV_FIFO_FLAG_AUTO_GROW);
+        ctx->pending = av_fifo_alloc2(1, sizeof(AMFPendingProps), AV_FIFO_FLAG_AUTO_GROW);
         if (!ctx->pending)
             return AVERROR(ENOMEM);
     }
@@ -582,12 +912,23 @@ int amf_init_filter_config(AVFilterLink *outlink, enum AVPixelFormat *in_format)
     outlink->w = ctx->width;
     outlink->h = ctx->height;
 
-    if (ctx->reset_sar)
-        outlink->sample_aspect_ratio = (AVRational){1, 1};
-    else if (inlink->sample_aspect_ratio.num) {
-        outlink->sample_aspect_ratio = av_mul_q((AVRational){outlink->h * inlink->w, outlink->w * inlink->h}, inlink->sample_aspect_ratio);
-    } else
-        outlink->sample_aspect_ratio = inlink->sample_aspect_ratio;
+    outlink->sample_aspect_ratio = amf_output_sar(ctx, (AVRational){ inlink->w, inlink->h },
+                                                outlink, inlink->sample_aspect_ratio);
+    if (ctx->transpose > 0 || outlink->w != inlink->w || outlink->h != inlink->h)
+        av_frame_side_data_remove_by_props(&outlink->side_data, &outlink->nb_side_data,
+                                           AV_SIDE_DATA_PROP_SIZE_DEPENDENT);
+    if (ctx->transpose > 0) {
+        err = amf_transpose_stereo3d(&outlink->side_data, &outlink->nb_side_data,
+                                     ctx->transpose, 1);
+        if (err < 0)
+            return err;
+    }
+    if ((ctx->out_primaries != AMF_COLOR_PRIMARIES_UNDEFINED &&
+         ctx->out_primaries != ctx->in_primaries) ||
+        (ctx->out_trc != AMF_COLOR_TRANSFER_CHARACTERISTIC_UNDEFINED &&
+         ctx->out_trc != ctx->in_trc))
+        av_frame_side_data_remove_by_props(&outlink->side_data, &outlink->nb_side_data,
+                                           AV_SIDE_DATA_PROP_COLOR_DEPENDENT);
 
     hwframes_out->width = outlink->w;
     hwframes_out->height = outlink->h;
@@ -601,12 +942,6 @@ int amf_init_filter_config(AVFilterLink *outlink, enum AVPixelFormat *in_format)
         return AVERROR(ENOMEM);
     }
     return 0;
-}
-
-void amf_free_amfsurface(void *opaque, uint8_t *data)
-{
-    AMFSurface *surface = (AMFSurface*)data;
-    surface->pVtbl->Release(surface);
 }
 
 AVFrame *amf_amfsurface_to_avframe(AVFilterContext *avctx, AMFSurface* pSurface)
@@ -628,10 +963,8 @@ AVFrame *amf_amfsurface_to_avframe(AVFilterContext *avctx, AMFSurface* pSurface)
                 goto fail;
             }
             frame->data[0] = (uint8_t *)pSurface;
-            frame->buf[1] = av_buffer_create((uint8_t *)pSurface, sizeof(AMFSurface),
-                                            amf_free_amfsurface,
-                                            (void*)avctx,
-                                            AV_BUFFER_FLAG_READONLY);
+            frame->buf[1] = ff_amf_surface_buffer_create(ctx->amf_device_ref, pSurface,
+                                                         AV_BUFFER_FLAG_READONLY);
             if (!frame->buf[1])
                 goto fail;
         } else { // FIXME: add processing of other hw formats
@@ -649,11 +982,10 @@ AVFrame *amf_amfsurface_to_avframe(AVFilterContext *avctx, AMFSurface* pSurface)
                 frame->data[0] = plane0->pVtbl->GetNative(plane0);
                 frame->data[1] = (uint8_t*)(intptr_t)0;
 
-                frame->buf[0] = av_buffer_create(NULL,
-                                        0,
-                                        amf_free_amfsurface,
-                                        pSurface,
-                                        AV_BUFFER_FLAG_READONLY);
+                frame->buf[0] = ff_amf_surface_buffer_create(ctx->amf_device_ref, pSurface,
+                                                             AV_BUFFER_FLAG_READONLY);
+                if (!frame->buf[0])
+                    goto fail;
             }
             break;
     #endif
@@ -663,11 +995,10 @@ AVFrame *amf_amfsurface_to_avframe(AVFilterContext *avctx, AMFSurface* pSurface)
                 AMFPlane *plane0 = pSurface->pVtbl->GetPlaneAt(pSurface, 0);
                 frame->data[3] = plane0->pVtbl->GetNative(plane0);
 
-                frame->buf[0] = av_buffer_create(NULL,
-                                        0,
-                                        amf_free_amfsurface,
-                                        pSurface,
-                                        AV_BUFFER_FLAG_READONLY);
+                frame->buf[0] = ff_amf_surface_buffer_create(ctx->amf_device_ref, pSurface,
+                                                             AV_BUFFER_FLAG_READONLY);
+                if (!frame->buf[0])
+                    goto fail;
             }
             break;
     #endif
@@ -783,6 +1114,9 @@ int amf_avframe_to_amfsurface(AVFilterContext *avctx, const AVFrame *frame, AMFS
 #if CONFIG_D3D11VA || CONFIG_DXVA2
     AMFSurfaceObserver *observer;
 #endif
+
+    if (!amf_crop_is_valid(frame))
+        return AVERROR(EINVAL);
 
     switch (frame->format) {
 #if CONFIG_D3D11VA
@@ -918,27 +1252,44 @@ int amf_avframe_to_amfsurface(AVFilterContext *avctx, const AVFrame *frame, AMFS
         hdrmeta_buffer = NULL;
     }
 
-    if (frame->crop_left || frame->crop_right || frame->crop_top || frame->crop_bottom) {
-        size_t crop_x = frame->crop_left;
-        size_t crop_y = frame->crop_top;
-        size_t crop_w = frame->width - (frame->crop_left + frame->crop_right);
-        size_t crop_h = frame->height - (frame->crop_top + frame->crop_bottom);
+    if (ctx->apply_crop &&
+        (frame->crop_left || frame->crop_right || frame->crop_top || frame->crop_bottom)) {
+        amf_int32 crop_w = frame->width  - frame->crop_left - frame->crop_right;
+        amf_int32 crop_h = frame->height - frame->crop_top  - frame->crop_bottom;
         AVFilterLink *outlink = avctx->outputs[0];
-        if (crop_x || crop_y) {
-            if (crop_w == outlink->w && crop_h == outlink->h) {
-                AMFData *cropped_buffer = NULL;
-                res = surface->pVtbl->Duplicate(surface, surface->pVtbl->GetMemoryType(surface), &cropped_buffer);
-                AMF_RETURN_IF_FALSE(avctx, res == AMF_OK, AVERROR(ENOMEM), "Duplicate() failed  with error %d\n", res);
+        const AVHWFramesContext *frames_out = (AVHWFramesContext *)ctx->hwframes_out_ref->data;
+
+        if (frame->format == AV_PIX_FMT_AMF_SURFACE ||
+            ((frame->crop_left || frame->crop_top) && ctx->transpose <= 0 &&
+             crop_w == outlink->w && crop_h == outlink->h &&
+             surface->pVtbl->GetFormat(surface) == av_av_to_amf_format(frames_out->sw_format))) {
+            AMFSurface *cropped = NULL;
+
+            res = ctx->amf_device_ctx->context->pVtbl->AllocSurface(ctx->amf_device_ctx->context,
+                                                                     surface->pVtbl->GetMemoryType(surface),
+                                                                     surface->pVtbl->GetFormat(surface),
+                                                                     crop_w, crop_h, &cropped);
+            if (res == AMF_OK)
+                res = surface->pVtbl->CopySurfaceRegion(surface, cropped, 0, 0,
+                                                        (amf_int32)frame->crop_left, (amf_int32)frame->crop_top,
+                                                        crop_w, crop_h);
+            if (res == AMF_OK)
+                res = surface->pVtbl->AddTo(surface, (AMFPropertyStorage *)cropped, true, false);
+            surface->pVtbl->Release(surface);
+            if (res != AMF_OK && cropped)
+                cropped->pVtbl->Release(cropped);
+            AMF_RETURN_IF_FALSE(avctx, res == AMF_OK, AVERROR_EXTERNAL, "Preparing the cropped surface failed with error %d\n", res);
+            surface = cropped;
+        } else {
+            res = surface->pVtbl->SetCrop(surface, (amf_int32)frame->crop_left,
+                                          (amf_int32)frame->crop_top, crop_w, crop_h);
+            if (res != AMF_OK) {
                 surface->pVtbl->Release(surface);
-                surface = (AMFSurface*)cropped_buffer;
+                av_log(avctx, AV_LOG_ERROR, "SetCrop() failed with error %d\n", res);
+                return AVERROR_EXTERNAL;
             }
-            else
-                surface->pVtbl->SetCrop(surface, (amf_int32)crop_x, (amf_int32)crop_y, (amf_int32)crop_w, (amf_int32)crop_h);
         }
-        else
-            surface->pVtbl->SetCrop(surface, (amf_int32)crop_x, (amf_int32)crop_y, (amf_int32)crop_w, (amf_int32)crop_h);
-    }
-    else if (hw_surface) {
+    } else if (hw_surface) {
         // input HW surfaces can be vertically aligned by 16; tell AMF the real size
         surface->pVtbl->SetCrop(surface, 0, 0, frame->width, frame->height);
     }

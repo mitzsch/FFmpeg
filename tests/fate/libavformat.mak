@@ -2,9 +2,22 @@ FATE_LIBAVFORMAT += fate-codecstring
 fate-codecstring: libavformat/tests/codecstring$(EXESUF)
 fate-codecstring: CMD = run libavformat/tests/codecstring$(EXESUF)
 
+# avformat_flush() on the files written by fate-lavf-ogg and fate-lavf-nut
+FATE_DEMUX_FLUSH := $(filter fate-lavf-nut, $(FATE_LAVF_CONTAINER)) \
+                    $(if $(call ALLYES,FLAC_PARSER),$(filter fate-lavf-ogg,$(FATE_LAVF_AUDIO)))
+FATE_DEMUX_FLUSH := $(FATE_DEMUX_FLUSH:fate-lavf-%=fate-demux-flush-%)
+$(FATE_DEMUX_FLUSH): fate-demux-flush-%: fate-lavf-% libavformat/tests/demux_flush$(EXESUF)
+$(FATE_DEMUX_FLUSH): CMD = run libavformat/tests/demux_flush$(EXESUF) $(TARGET_PATH)/tests/data/lavf/lavf.$(@:fate-demux-flush-%=%) $(@:fate-demux-flush-%=%)
+$(FATE_DEMUX_FLUSH:fate-demux-flush-%=fate-lavf-%): KEEP_FILES ?= 1
+FATE_LIBAVFORMAT-$(CONFIG_FFMPEG) += $(FATE_DEMUX_FLUSH)
+
 FATE_LIBAVFORMAT += fate-demux-probe
 fate-demux-probe: libavformat/tests/demux_probe$(EXESUF)
 fate-demux-probe: CMD = run libavformat/tests/demux_probe$(EXESUF)
+
+FATE_LIBAVFORMAT-$(CONFIG_RAWVIDEO_DECODER) += fate-demux-probe-stream-options
+fate-demux-probe-stream-options: libavformat/tests/demux_probe$(EXESUF)
+fate-demux-probe-stream-options: CMD = run libavformat/tests/demux_probe$(EXESUF) stream-options
 
 #FATE_LIBAVFORMAT-$(HAVE_PTHREADS) += fate-async
 #fate-async: libavformat/tests/async$(EXESUF)
@@ -64,6 +77,10 @@ FATE_LIBAVFORMAT-$(CONFIG_HTTP_PROTOCOL) += fate-httpcookie
 fate-httpcookie: libavformat/tests/httpcookie$(EXESUF)
 fate-httpcookie: CMD = run libavformat/tests/httpcookie$(EXESUF)
 
+FATE_LIBAVFORMAT-$(CONFIG_LIBSSH_PROTOCOL) += fate-libssh-decode-path
+fate-libssh-decode-path: libavformat/tests/libssh$(EXESUF)
+fate-libssh-decode-path: CMD = run libavformat/tests/libssh$(EXESUF)
+
 FATE_LIBAVFORMAT-$(CONFIG_NETWORK) += fate-noproxy
 fate-noproxy: libavformat/tests/noproxy$(EXESUF)
 fate-noproxy: CMD = run libavformat/tests/noproxy$(EXESUF)
@@ -101,6 +118,14 @@ FATE_LIBAVFORMAT-yes += fate-url
 fate-url: libavformat/tests/url$(EXESUF)
 fate-url: CMD = run libavformat/tests/url$(EXESUF)
 
+FATE_LIBAVFORMAT-$(call ALLYES, HLS_MUXER MP4_MUXER) += fate-hlsenc-filenames
+fate-hlsenc-filenames: libavformat/tests/hlsenc$(EXESUF)
+fate-hlsenc-filenames: CMD = run libavformat/tests/hlsenc$(EXESUF)
+
+FATE_LIBAVFORMAT-$(call ALLYES, HLS_MUXER MP4_MUXER FILE_PROTOCOL) += fate-hlsenc-file-filenames
+fate-hlsenc-file-filenames: libavformat/tests/hlsenc$(EXESUF)
+fate-hlsenc-file-filenames: CMD = run libavformat/tests/hlsenc$(EXESUF) file
+
 FATE_LIBAVFORMAT-$(CONFIG_IMF_DEMUXER) += fate-imf
 fate-imf: libavformat/tests/imf$(EXESUF)
 fate-imf: CMD = run libavformat/tests/imf$(EXESUF)
@@ -113,6 +138,22 @@ FATE_LIBAVFORMAT += fate-seek_utils
 fate-seek_utils: libavformat/tests/seek_utils$(EXESUF)
 fate-seek_utils: CMD = run libavformat/tests/seek_utils$(EXESUF)
 
+FATE_LIBAVFORMAT_SAMPLES-$(call ALLYES, AVFORMAT AC3_PARSER AC3_DECODER) += fate-parse-skip-samples
+fate-parse-skip-samples: libavformat/tests/parse_skip_samples$(EXESUF)
+fate-parse-skip-samples: CMD = run libavformat/tests/parse_skip_samples$(EXESUF) $(TARGET_SAMPLES)/ac3/millers_crossing_4.0.ac3
+
+FATE_EXTERN += $(FATE_LIBAVFORMAT_SAMPLES-yes)
+
+# 103-byte BRSTM with samples_per_block set to zero
+BRSTM_ZERO_SAMPLES_1 = UlNUTf7/AQAAAABnAA5IRUFEAAAAUAAAAAAAAAAYAAAAAAAAAAAAAAAAAAAAAAAAAQAfQAAA
+BRSTM_ZERO_SAMPLES_2 = AAAAAAAAAAEAAABmAAAAAQAAAAEAAAAAAAAAAQAAAAEAAAABAAAAAERBVEEAAAAJAA==
+BRSTM_DATA_URI = data:application/octet-stream;base64,
+BRSTM_ZERO_SAMPLES_URI = $(BRSTM_DATA_URI)$(BRSTM_ZERO_SAMPLES_1)$(BRSTM_ZERO_SAMPLES_2)
+FATE_LIBAVFORMAT-$(call ALLYES, BRSTM_DEMUXER DATA_PROTOCOL FFPROBE) += fate-brstm-zero-samples-per-block
+fate-brstm-zero-samples-per-block: ffprobe$(PROGSSUF)$(EXESUF)
+fate-brstm-zero-samples-per-block: CMD = probe -v quiet -show_error -of default=nw=1 \
+    "$(BRSTM_ZERO_SAMPLES_URI)" || true
+
 FATE_LIBAVFORMAT += $(FATE_LIBAVFORMAT-yes)
 FATE-$(CONFIG_AVFORMAT) += $(FATE_LIBAVFORMAT)
-fate-libavformat: $(FATE_LIBAVFORMAT)
+fate-libavformat: $(FATE_LIBAVFORMAT) $(if $(SAMPLES),$(FATE_LIBAVFORMAT_SAMPLES-yes))

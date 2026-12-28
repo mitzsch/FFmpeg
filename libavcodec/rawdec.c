@@ -95,11 +95,14 @@ static av_cold int raw_init_decoder(AVCodecContext *avctx)
     }
 
     if (desc->flags & AV_PIX_FMT_FLAG_PAL) {
-        context->palette = av_buffer_alloc(AVPALETTE_SIZE);
+        const AVPacketSideData *palette = ff_get_coded_side_data(avctx, AV_PKT_DATA_PALETTE);
+
+        context->palette = av_buffer_allocz(AVPALETTE_SIZE);
         if (!context->palette)
             return AVERROR(ENOMEM);
-        memset(context->palette->data, 0, AVPALETTE_SIZE);
-        if (avctx->bits_per_coded_sample == 1)
+        if (palette && palette->size == AVPALETTE_SIZE)
+            memcpy(context->palette->data, palette->data, AVPALETTE_SIZE);
+        else if (avctx->bits_per_coded_sample == 1)
             memset(context->palette->data, 0xff, 4);
     }
 
@@ -123,8 +126,14 @@ static av_cold int raw_init_decoder(AVCodecContext *avctx)
         context->is_nut_pal8 = 1;
 
     if (avctx->codec_tag == AV_RL32("yuv2") &&
-        avctx->pix_fmt   == AV_PIX_FMT_YUYV422)
+        avctx->pix_fmt   == AV_PIX_FMT_YUYV422) {
         context->is_yuv2 = 1;
+        /* QuickTime Component Video is full range BT.601 */
+        if (avctx->color_range == AVCOL_RANGE_UNSPECIFIED)
+            avctx->color_range = AVCOL_RANGE_JPEG;
+        if (avctx->colorspace == AVCOL_SPC_UNSPECIFIED)
+            avctx->colorspace = AVCOL_SPC_SMPTE170M;
+    }
 
     return 0;
 }
@@ -144,7 +153,7 @@ static void flip(AVCodecContext *avctx, AVFrame *frame)
  * Scale buffer to 16 bits per coded sample resolution
  */
 #define MKSCALE16(name, r16, w16) \
-static void name(AVCodecContext *avctx, uint8_t * dst, const uint8_t *buf, int buf_size, int packed) \
+static int name(AVCodecContext *avctx, uint8_t * dst, const uint8_t *buf, int buf_size, int packed) \
 { \
     int i; \
     if (!packed) { \
@@ -152,12 +161,15 @@ static void name(AVCodecContext *avctx, uint8_t * dst, const uint8_t *buf, int b
             w16(dst + i, SCALE16(r16(buf + i), avctx->bits_per_coded_sample)); \
     } else { \
         GetBitContext gb; \
-        init_get_bits(&gb, buf, buf_size * 8); \
+        int ret = init_get_bits8(&gb, buf, buf_size); \
+        if (ret < 0) \
+            return ret; \
         for (i = 0; i < avctx->width * avctx->height; i++) { \
             int sample = get_bits(&gb, avctx->bits_per_coded_sample); \
             w16(dst + i*2, SCALE16(sample, avctx->bits_per_coded_sample)); \
         } \
    } \
+   return 0; \
 }
 
 MKSCALE16(scale16be, AV_RB16, AV_WB16)
@@ -332,9 +344,11 @@ static int raw_decode(AVCodecContext *avctx, AVFrame *frame,
         }
 
         if (desc->flags & AV_PIX_FMT_FLAG_BE)
-            scale16be(avctx, dst, buf, buf_size, packed);
+            res = scale16be(avctx, dst, buf, buf_size, packed);
         else
-            scale16le(avctx, dst, buf, buf_size, packed);
+            res = scale16le(avctx, dst, buf, buf_size, packed);
+        if (res < 0)
+            return res;
 
         buf = dst;
     } else if (need_copy) {
@@ -382,6 +396,9 @@ static int raw_decode(AVCodecContext *avctx, AVFrame *frame,
             if (avpkt->size > vid_size && pal_size <= AVPALETTE_SIZE) {
                 const uint8_t *pal = avpkt->data + vid_size;
                 memcpy(context->palette->data, pal, pal_size);
+                if (HAVE_BIGENDIAN)
+                    context->bbdsp.bswap_buf((uint32_t *)context->palette->data,
+                                             (const uint32_t *)context->palette->data, pal_size / 4);
             }
         }
     }
@@ -395,6 +412,7 @@ static int raw_decode(AVCodecContext *avctx, AVFrame *frame,
         avctx->pix_fmt==AV_PIX_FMT_MONOWHITE ||
         avctx->pix_fmt==AV_PIX_FMT_MONOBLACK ||
         avctx->pix_fmt==AV_PIX_FMT_PAL8) &&
+        avctx->codec_tag != MKTAG('u', 'n', 'c', 'v') &&
         FFALIGN(frame->linesize[0], linesize_align) * avctx->height <= buf_size)
         frame->linesize[0] = FFALIGN(frame->linesize[0], linesize_align);
 

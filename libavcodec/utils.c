@@ -34,18 +34,23 @@
 #include "libavutil/imgutils.h"
 #include "libavutil/pixfmt.h"
 #include "libavutil/timecode_internal.h"
+#include "adpcm_data.h"
 #include "avcodec.h"
 #include "codec.h"
 #include "codec_desc.h"
 #include "codec_internal.h"
 #include "codec_par.h"
 #include "decode.h"
+#include "g729.h"
+#include "gsm.h"
 #include "hwconfig.h"
 #include "libavutil/refstruct.h"
 #include "thread.h"
 #include "threadframe.h"
 #include "internal.h"
+#include "mpeg4audio.h"
 #include "put_bits.h"
+#include "qdesign.h"
 #include "startcode.h"
 #include <stdlib.h>
 #include <limits.h>
@@ -577,9 +582,16 @@ int av_get_bits_per_sample(enum AVCodecID codec_id)
     }
 }
 
+/* Duration of whole blocks, or 0 when it does not fit in an int. */
+static int blocks_duration(int blocks, int samples)
+{
+    return blocks <= INT_MAX / samples ? blocks * samples : 0;
+}
+
 static int get_audio_frame_duration(enum AVCodecID id, int sr, int ch, int ba,
                                     uint32_t tag, int bits_per_coded_sample, int64_t bitrate,
-                                    uint8_t * extradata, int frame_size, int frame_bytes)
+                                    uint8_t * extradata, int extradata_size,
+                                    int frame_size, int frame_bytes)
 {
     int bps = av_get_exact_bits_per_sample(id);
     int framecount = (ba > 0 && frame_bytes / ba > 0) ? frame_bytes / ba : 1;
@@ -591,16 +603,61 @@ static int get_audio_frame_duration(enum AVCodecID id, int sr, int ch, int ba,
 
     /* codecs with a fixed packet duration */
     switch (id) {
+#if CONFIG_MPEG4AUDIO
+    case AV_CODEC_ID_AAC: {
+        MPEG4AudioConfig cfg = { 0 };
+
+        if (extradata_size > 0 &&
+            avpriv_mpeg4audio_get_config2(&cfg, extradata, extradata_size, 1, NULL) >= 0 &&
+            cfg.frame_length > 0) {
+            if (cfg.object_type == AOT_AAC_LC && cfg.sbr < 0 &&
+                sr == 2LL * cfg.sample_rate && frame_size == 2LL * cfg.frame_length)
+                return frame_size;
+            /* The container may still report a provisional rate during probing. */
+            if (!sr || sr == FFMAX(cfg.sample_rate, cfg.ext_sample_rate))
+                return ff_mpeg4audio_frame_length(&cfg);
+        }
+        break;
+    }
+#endif
+    case AV_CODEC_ID_QDM2:
+    case AV_CODEC_ID_QDMC: {
+        QDesignConfig cfg;
+
+        if (extradata_size < 36 || frame_bytes < 0)
+            break;
+        if (!ff_qdesign_read_extradata(&cfg, id, extradata, extradata_size))
+            return 0;
+        if (!frame_bytes)
+            return cfg.frame_size;
+        if (!cfg.block_size || frame_bytes % cfg.block_size)
+            return 0;
+        return blocks_duration(frame_bytes / cfg.block_size, cfg.frame_size);
+    }
+    case AV_CODEC_ID_G729:
+    case AV_CODEC_ID_ACELP_KELVIN: {
+        /* As in g729dec, only the 8 kbit/s format can group frames. */
+        int64_t block = (G729_8K_BLOCK_SIZE + (id == AV_CODEC_ID_ACELP_KELVIN)) * (int64_t)ch;
+        if (block > 0 && frame_bytes > 0 && !(frame_bytes % block))
+            return blocks_duration(frame_bytes / block, 2 * SUBFRAME_SIZE);
+        break;
+    }
+    case AV_CODEC_ID_GSM:
+        return blocks_duration(FFMAX(1, frame_bytes / GSM_BLOCK_SIZE), GSM_FRAME_SIZE);
+    case AV_CODEC_ID_GSM_MS:
+        return blocks_duration(ba > 0 ? framecount : FFMAX(1, frame_bytes / GSM_MS_BLOCK_SIZE),
+                               2 * GSM_FRAME_SIZE);
     case AV_CODEC_ID_ADPCM_ADX:    return   32;
-    case AV_CODEC_ID_ADPCM_IMA_QT: return   64;
+    case AV_CODEC_ID_ADPCM_IMA_QT:
+        if (frame_bytes <= 0)
+            return 64;
+        return ch > 0 && !(frame_bytes % (34LL * ch)) ? blocks_duration(frame_bytes / (34LL * ch), 64) : 0;
     case AV_CODEC_ID_ADPCM_EA_XAS: return  128;
     case AV_CODEC_ID_AMR_NB:
     case AV_CODEC_ID_EVRC:
-    case AV_CODEC_ID_GSM:
     case AV_CODEC_ID_QCELP:
     case AV_CODEC_ID_RA_288:       return  160;
-    case AV_CODEC_ID_AMR_WB:
-    case AV_CODEC_ID_GSM_MS:       return  320;
+    case AV_CODEC_ID_AMR_WB:       return  320;
     case AV_CODEC_ID_MP1:          return  384;
     case AV_CODEC_ID_ATRAC1:       return  512;
     case AV_CODEC_ID_ATRAC9:
@@ -642,14 +699,14 @@ static int get_audio_frame_duration(enum AVCodecID id, int sr, int ch, int ba,
             }
         } else if (id == AV_CODEC_ID_ILBC) {
             switch (ba) {
-            case 38: return 160;
-            case 50: return 240;
+            case 38: return frame_bytes % ba ? 0 : blocks_duration(framecount, 160);
+            case 50: return frame_bytes % ba ? 0 : blocks_duration(framecount, 240);
             }
         }
     }
 
     if (frame_bytes > 0) {
-        /* calc from frame_bytes only */
+        /* calc from frame_bytes, and the code width for G.726 */
         int64_t d = INT64_MIN;
         switch(id) {
         case AV_CODEC_ID_TRUESPEECH : d = 240LL * (frame_bytes / 32); break;
@@ -657,15 +714,11 @@ static int get_audio_frame_duration(enum AVCodecID id, int sr, int ch, int ba,
         case AV_CODEC_ID_RA_144     : d = 160LL * (frame_bytes / 20); break;
         case AV_CODEC_ID_APTX       : d =   4LL * (frame_bytes /  4); break;
         case AV_CODEC_ID_APTX_HD    : d =   4LL * (frame_bytes /  6); break;
+        case AV_CODEC_ID_ADPCM_G726 :
+        case AV_CODEC_ID_ADPCM_G726LE: if (bps > 0) d = 8LL * frame_bytes / bps; break;
         }
         if (d > INT64_MIN)
             return ((int)d == d && d > 0) ? d : 0;
-
-        if (bps > 0) {
-            /* calc from frame_bytes and bits_per_coded_sample */
-            if (id == AV_CODEC_ID_ADPCM_G726 || id == AV_CODEC_ID_ADPCM_G726LE)
-                return frame_bytes * 8 / bps;
-        }
 
         if (ch > 0 && ch < INT_MAX/16) {
             /* calc from frame_bytes and channels */
@@ -716,9 +769,9 @@ static int get_audio_frame_duration(enum AVCodecID id, int sr, int ch, int ba,
             case AV_CODEC_ID_XAN_DPCM:
                 return (frame_bytes - 2 * ch) / ch;
             case AV_CODEC_ID_MACE3:
-                return 3 * frame_bytes / ch;
             case AV_CODEC_ID_MACE6:
-                return 6 * frame_bytes / ch;
+                d = frame_bytes * (id == AV_CODEC_ID_MACE3 ? 3LL : 6LL) / ch;
+                return d <= INT_MAX ? d : 0;
             case AV_CODEC_ID_PCM_LXF:
                 return 2 * (frame_bytes / (5 * ch));
             case AV_CODEC_ID_IAC:
@@ -738,7 +791,7 @@ static int get_audio_frame_duration(enum AVCodecID id, int sr, int ch, int ba,
 
             if (ba > 0) {
                 /* calc from frame_bytes, channels, and block_align */
-                int blocks = frame_bytes / ba;
+                int blocks = frame_bytes / ba, rem = frame_bytes % ba;
                 int64_t tmp = 0;
                 switch (id) {
                 case AV_CODEC_ID_ADPCM_IMA_XBOX:
@@ -746,11 +799,18 @@ static int get_audio_frame_duration(enum AVCodecID id, int sr, int ch, int ba,
                         return 0;
                     tmp = blocks * ((ba - 4 * ch) / (bps * ch) * 8);
                     break;
-                case AV_CODEC_ID_ADPCM_IMA_WAV:
-                    if (bps < 2 || bps > 5)
+                case AV_CODEC_ID_ADPCM_IMA_WAV: {
+                    int64_t group_size;
+                    int group_samples;
+                    if (bps < 2 || bps > 5 || ba < 4LL * ch)
                         return 0;
-                    tmp = blocks * (1LL + (ba - 4 * ch) / (bps * ch) * 8LL);
+                    group_size = (int64_t)ff_adpcm_ima_block_sizes[bps - 2] * ch;
+                    group_samples = ff_adpcm_ima_block_samples[bps - 2];
+                    tmp = blocks * (1 + (ba - 4LL * ch) / group_size * group_samples);
+                    if (rem >= 4LL * ch)
+                        tmp += 1 + (rem - 4LL * ch) / group_size * group_samples;
                     break;
+                }
                 case AV_CODEC_ID_ADPCM_IMA_DK3:
                     tmp = blocks * (((ba - 16LL) * 2 / 3 * 4) / ch);
                     break;
@@ -761,7 +821,11 @@ static int get_audio_frame_duration(enum AVCodecID id, int sr, int ch, int ba,
                     tmp = blocks * ((ba - 4LL * ch) * 2 / ch);
                     break;
                 case AV_CODEC_ID_ADPCM_MS:
+                    if (ba < 7 * ch)
+                        return 0;
                     tmp = blocks * (2 + (ba - 7LL * ch) * 2LL / ch);
+                    if (rem >= 7LL * ch)
+                        tmp += 2 + (rem - 7LL * ch) * 2 / ch;
                     break;
                 case AV_CODEC_ID_ADPCM_MTAF:
                     tmp = blocks * (ba - 16LL) * 2 / ch;
@@ -769,6 +833,8 @@ static int get_audio_frame_duration(enum AVCodecID id, int sr, int ch, int ba,
                 case AV_CODEC_ID_ADPCM_XMD:
                     tmp = blocks * 32;
                     break;
+                case AV_CODEC_ID_ADPCM_SANYO:
+                    return extradata_size == 2 && AV_RL16(extradata) ? blocks_duration(blocks, AV_RL16(extradata)) : 0;
                 case AV_CODEC_ID_ADPCM_IMA_CITRIX:
                     if (bps != 2 || ch > 2 || ba < 4 * ch || (ch == 2 && ba % 8))
                         return 0;
@@ -826,8 +892,8 @@ int av_get_audio_frame_duration(AVCodecContext *avctx, int frame_bytes)
     duration = get_audio_frame_duration(avctx->codec_id, avctx->sample_rate,
                                     channels, avctx->block_align,
                                     avctx->codec_tag, avctx->bits_per_coded_sample,
-                                    avctx->bit_rate, avctx->extradata, avctx->frame_size,
-                                    frame_bytes);
+                                    avctx->bit_rate, avctx->extradata, avctx->extradata_size,
+                                    avctx->frame_size, frame_bytes);
     return FFMAX(0, duration);
 }
 
@@ -839,8 +905,8 @@ int av_get_audio_frame_duration2(AVCodecParameters *par, int frame_bytes)
     duration = get_audio_frame_duration(par->codec_id, par->sample_rate,
                                     channels, par->block_align,
                                     par->codec_tag, par->bits_per_coded_sample,
-                                    par->bit_rate, par->extradata, par->frame_size,
-                                    frame_bytes);
+                                    par->bit_rate, par->extradata, par->extradata_size,
+                                    par->frame_size, frame_bytes);
     return FFMAX(0, duration);
 }
 

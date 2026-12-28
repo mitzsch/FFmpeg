@@ -31,7 +31,7 @@
 #define IS_IRAP(s) (IS_IDR(s) || IS_CRA(s))
 #define IS_GDR(s)  ((s)->vcl_unit_type == VVC_GDR_NUT)
 #define IS_CVSS(s) (IS_IRAP(s)|| IS_GDR(s))
-#define IS_CLVSS(s) (IS_CVSS(s) && s->no_output_before_recovery_flag)
+#define IS_CLVSS(s) (IS_IDR(s) || (IS_CVSS(s) && (s)->layer->last_eos))
 #define IS_RASL(s) ((s)->vcl_unit_type == VVC_RASL_NUT)
 #define IS_RADL(s) ((s)->vcl_unit_type == VVC_RADL_NUT)
 
@@ -39,11 +39,10 @@
 #define IS_P(rsh) ((rsh)->sh_slice_type == VVC_SLICE_TYPE_P)
 #define IS_B(rsh) ((rsh)->sh_slice_type == VVC_SLICE_TYPE_B)
 
-#define INV_POC INT_MIN
-#define GDR_IS_RECOVERED(s)  (s->gdr_recovery_point_poc == INV_POC)
-#define GDR_SET_RECOVERED(s) (s->gdr_recovery_point_poc =  INV_POC)
+#define GDR_IS_RECOVERED(s)  ((s)->layer->gdr_recovery_point_poc == INT64_MIN)
+#define GDR_SET_RECOVERED(s) ((s)->layer->gdr_recovery_point_poc = INT64_MIN)
 
-#define LMCS_MAX_BIT_DEPTH  12
+#define LMCS_MAX_BIT_DEPTH  16
 #define LMCS_MAX_LUT_SIZE   (1 << LMCS_MAX_BIT_DEPTH)
 #define LMCS_MAX_BIN_SIZE   16
 #define LADF_MAX_INTERVAL   5
@@ -81,7 +80,7 @@ typedef struct VVCSPS {
     uint32_t    ladf_interval_lower_bound[LADF_MAX_INTERVAL];       ///< SpsLadfIntervalLowerBound[]
     uint8_t     log2_parallel_merge_level;                          ///< sps_log2_parallel_merge_level_minus2 + 2;
     uint8_t     log2_transform_range;                               ///< Log2TransformRange
-    int8_t      chroma_qp_table[3][VVC_MAX_POINTS_IN_QP_TABLE];     ///< ChromaQpTable
+    int8_t      chroma_qp_table[3][VVC_MAX_POINTS_IN_QP_TABLE + 1]; ///< ChromaQpTable
 } VVCSPS;
 
 typedef struct DBParams {
@@ -207,7 +206,7 @@ typedef struct VVCLMCS {
         uint16_t u16[LMCS_MAX_LUT_SIZE]; ///< for high bit-depth
     } fwd_lut, inv_lut;
 
-    uint16_t pivot[LMCS_MAX_BIN_SIZE + 1];
+    uint32_t pivot[LMCS_MAX_BIN_SIZE + 1];
     uint16_t chroma_scale_coeff[LMCS_MAX_BIN_SIZE];
 } VVCLMCS;
 
@@ -221,9 +220,6 @@ typedef struct VVCParamSets {
     const VVCALF            *alf_list[VVC_MAX_ALF_COUNT];       ///< RefStruct reference
     const H266RawAPS        *lmcs_list[VVC_MAX_LMCS_COUNT];     ///< RefStruct reference
     const VVCScalingList    *scaling_list[VVC_MAX_SL_COUNT];    ///< RefStruct reference
-
-    // Bit field of SPS IDs used in the current CVS
-    uint16_t                 sps_id_used;
 } VVCParamSets;
 
 typedef struct VVCFrameParamSets {

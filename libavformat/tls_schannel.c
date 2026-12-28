@@ -866,6 +866,7 @@ static int tls_handshake_loop(URLContext *h, int initial)
                 goto fail;
             }
             c->enc_buf_offset += ret;
+#if CONFIG_UDP_PROTOCOL
             if (s->is_dtls && !recv_addr_len) {
                 ff_udp_get_last_recv_addr(uc, &recv_addr, &recv_addr_len);
 
@@ -878,6 +879,7 @@ static int tls_handshake_loop(URLContext *h, int initial)
                     av_log(h, AV_LOG_TRACE, "Set UDP remote addr on UDP socket, now 'connected'\n");
                 }
             }
+#endif
         }
 
         /* input buffers */
@@ -1122,6 +1124,11 @@ static int tls_open(URLContext *h, const char *uri, int flags, AVDictionary **op
     PCCERT_CONTEXT crtctx = NULL;
     NCRYPT_KEY_HANDLE key = 0;
     int ret = 0;
+
+    if (s->peer_fp) {
+        av_log(h, AV_LOG_ERROR, "peer_fp is not supported with SChannel\n");
+        return AVERROR(ENOSYS);
+    }
 
     if (!s->external_sock) {
         if ((ret = ff_tls_open_underlying(s, h, uri, options)) < 0)

@@ -19,6 +19,7 @@
  */
 
 #include "libavutil/eval.h"
+#include "libavutil/mem.h"
 #include "libavutil/opt.h"
 #include "libavutil/pixdesc.h"
 #include "libavutil/pixfmt.h"
@@ -107,6 +108,12 @@ typedef struct XFadeContext {
     // PTS offset between first and second input
     int64_t inputs_offset_pts;
 
+    // EOF PTS of the first input if it ended before the transition
+    int64_t first_eof_pts;
+
+    // Duration of one frame
+    int64_t frame_pts;
+
     // Duration of the transition
     int64_t duration_pts;
 
@@ -126,7 +133,9 @@ typedef struct XFadeContext {
     void (*transitionf)(AVFilterContext *ctx, const AVFrame *a, const AVFrame *b, AVFrame *out, float progress,
                         int slice_start, int slice_end, int jobnr);
 
-    AVExpr *e;
+    AVExpr **e;
+    int nb_exprs;
+    int nb_jobs;
 } XFadeContext;
 
 static const char *const var_names[] = {   "X",   "Y",   "W",   "H",   "A",   "B",   "PLANE",          "P",        NULL };
@@ -161,7 +170,11 @@ static av_cold void uninit(AVFilterContext *ctx)
 {
     XFadeContext *s = ctx->priv;
 
-    av_expr_free(s->e);
+    if (s->e) {
+        for (int i = 0; i < s->nb_exprs; i++)
+            av_expr_free(s->e[i]);
+        av_freep(&s->e);
+    }
 }
 
 #define OFFSET(x) offsetof(XFadeContext, x)
@@ -243,6 +256,7 @@ static void custom##name##_transition(AVFilterContext *ctx,                     
                             int slice_start, int slice_end, int jobnr)               \
 {                                                                                    \
     XFadeContext *s = ctx->priv;                                                     \
+    AVExpr *e = s->e[s->nb_exprs == 1 ? 0 : jobnr];                                  \
     const int height = slice_end - slice_start;                                      \
     const int width = out->width;                                                    \
                                                                                      \
@@ -264,7 +278,7 @@ static void custom##name##_transition(AVFilterContext *ctx,                     
                 values[VAR_X] = x;                                                   \
                 values[VAR_A] = xf0[x];                                              \
                 values[VAR_B] = xf1[x];                                              \
-                dst[x] = av_expr_eval(s->e, values, s);                              \
+                dst[x] = av_expr_eval(e, values, s);                                 \
             }                                                                        \
                                                                                      \
             dst += out->linesize[p] / div;                                           \
@@ -2105,6 +2119,8 @@ static int config_output(AVFilterLink *outlink)
     s->white[1] = s->white[2] = s->is_rgb ? s->max_value : s->max_value / 2;
 
     s->start_pts = s->inputs_offset_pts = AV_NOPTS_VALUE;
+    s->first_eof_pts = 0;
+    s->frame_pts = av_rescale_q(1, av_inv_q(ol->frame_rate), outlink->time_base);
 
     s->duration_pts = av_rescale_q(s->duration, AV_TIME_BASE_Q, outlink->time_base);
     if (!s->duration_pts)
@@ -2173,6 +2189,8 @@ static int config_output(AVFilterLink *outlink)
     default: return AVERROR_BUG;
     }
 
+    s->nb_jobs = av_clip(ff_filter_get_nb_threads(ctx), 1, outlink->h);
+
     if (s->transition == CUSTOM) {
         static const char *const func2_names[]    = {
             "a0", "a1", "a2", "a3",
@@ -2183,14 +2201,20 @@ static int config_output(AVFilterLink *outlink)
             a0, a1, a2, a3,
             b0, b1, b2, b3,
             NULL };
-        int ret;
 
         if (!s->custom_str)
             return AVERROR(EINVAL);
-        ret = av_expr_parse(&s->e, s->custom_str, var_names,
-                            NULL, NULL, func2_names, func2, 0, ctx);
-        if (ret < 0)
-            return ret;
+        /* without threads the slices run in order and st() carries over to the next one */
+        s->nb_exprs = ctx->thread_type ? s->nb_jobs : 1;
+        s->e = av_calloc(s->nb_exprs, sizeof(*s->e));
+        if (!s->e)
+            return AVERROR(ENOMEM);
+        for (int i = 0; i < s->nb_exprs; i++) {
+            int ret = av_expr_parse(&s->e[i], s->custom_str, var_names,
+                                    NULL, NULL, func2_names, func2, 0, ctx);
+            if (ret < 0)
+                return ret;
+        }
     }
 
     return 0;
@@ -2223,8 +2247,7 @@ static int xfade_frame(AVFilterContext *ctx, AVFrame *a, AVFrame *b)
     av_frame_copy_props(out, a);
 
     td.xf[0] = a, td.xf[1] = b, td.out = out, td.progress = progress;
-    ff_filter_execute(ctx, xfade_slice, &td, NULL,
-                      FFMIN(outlink->h, ff_filter_get_nb_threads(ctx)));
+    ff_filter_execute(ctx, xfade_slice, &td, NULL, s->nb_jobs);
 
     out->pts = s->pts;
 
@@ -2243,10 +2266,10 @@ static int forward_frame(XFadeContext *s,
         return ret;
 
     if (ret > 0) {
-        // If we do not have an offset yet, it's because we
-        // never got a first input. Just offset to 0
+        // Without an offset the first input had no frames or ended before
+        // the transition, so start where it ended, or at 0
         if (s->inputs_offset_pts == AV_NOPTS_VALUE)
-            s->inputs_offset_pts = -frame->pts;
+            s->inputs_offset_pts = s->first_eof_pts - frame->pts;
 
         // We got a frame, nothing to do other than adjusting the timestamp
         frame->pts += s->inputs_offset_pts;
@@ -2256,7 +2279,7 @@ static int forward_frame(XFadeContext *s,
     // Forward status with our timestamp
     if (ff_inlink_acknowledge_status(inlink, &status, &status_pts)) {
         if (s->inputs_offset_pts == AV_NOPTS_VALUE)
-            s->inputs_offset_pts = -status_pts;
+            s->inputs_offset_pts = s->first_eof_pts - status_pts;
 
         ff_outlink_set_status(outlink, status, status_pts + s->inputs_offset_pts);
         return 0;
@@ -2355,6 +2378,9 @@ static int xfade_activate(AVFilterContext *avctx)
         // No more frames from first input, do not report EOF though, we will just
         // forward the second input frames in the next activate calls.
         s->passthrough = 1;
+        if (s->start_pts != AV_NOPTS_VALUE)
+            s->first_eof_pts = status_pts > s->pts ? status_pts :
+                               s->pts + FFMAX(s->frame_pts, 1);
         ff_filter_set_ready(avctx, 100);
         return 0;
     }

@@ -45,6 +45,13 @@ struct AVDeviceInfoList;
 #define FF_INFMT_FLAG_ID3V2_AUTO                               (1 << 2)
 
 /**
+ * The demuxer implements FFInputFormat.read_flush. The field must not be
+ * accessed without this flag, as the FFInputFormats of an older libavdevice
+ * end before it.
+ */
+#define FF_INFMT_FLAG_READ_FLUSH                               (1 << 3)
+
+/**
  * Input format stream state
  * The stream states to be used for FFInputFormat::read_set_state
  */
@@ -190,6 +197,27 @@ typedef struct FFInputFormat {
      * @see avdevice_list_devices() for more details.
      */
     int (*get_device_list)(struct AVFormatContext *s, struct AVDeviceInfoList *device_list);
+
+    /**
+     * Discard the demuxer's private read state, as after a discontinuity in
+     * the byte stream. Called by avformat_flush() after ff_read_frame_flush(),
+     * with s->pb at the position to continue reading from, which may be the
+     * position where the last read stopped; a demuxer can then keep its state.
+     * It should not read from s->pb; a demuxer that has to resynchronize
+     * should do so in the next read_packet() call. Only called if
+     * FF_INFMT_FLAG_READ_FLUSH is set.
+     *
+     * @return >= 0 on success, a negative AVERROR code on failure
+     */
+    int (*read_flush)(struct AVFormatContext *s);
+
+    /**
+     * Finalize trims after probing. The rate may be unchanged, in which
+     * case the demuxer can release any temporary packet data.
+     *
+     * @return >= 0 on success, a negative AVERROR code on failure
+     */
+    int (*rescale_probed_trims)(struct AVFormatContext *s, struct AVStream *st, int from_rate);
 } FFInputFormat;
 
 static inline const FFInputFormat *ffifmt(const AVInputFormat *fmt)
@@ -243,6 +271,12 @@ typedef struct FFStreamInfo {
 int ff_read_packet(AVFormatContext *s, AVPacket *pkt);
 
 void ff_read_frame_flush(AVFormatContext *s);
+
+/**
+ * Reset the read state of one stream as ff_read_frame_flush() does for all
+ * of them, without flushing the packet queue.
+ */
+void ff_read_frame_flush_stream(AVFormatContext *s, AVStream *st);
 
 /**
  * Perform a binary search using av_index_search_timestamp() and
@@ -400,15 +434,18 @@ int ff_find_stream_index(const AVFormatContext *s, int id);
  *
  *   <reserved> <priming> <remainder> <valid samples>
  *
- * The decoded stream holds the three sample counts back to back, the priming
- * and remainder samples being encoder artifacts.
+ * The encoded frames hold the three sample counts back to back, the priming
+ * and remainder samples being encoder artifacts. The counts are returned as
+ * the tag stores them: a caller whose decoder adds a delay of its own, as the
+ * MP3 one does, shifts the valid samples later by that delay, adding it to
+ * the priming and subtracting it from the remainder.
  *
  * The counts are returned small enough to be added and rescaled without
  * overflowing.
  *
  * @param value     tag contents
- * @param priming   number of samples to discard at the start of the stream
- * @param remainder number of samples to discard at the end of the stream
+ * @param priming   samples the encoder added at the start of the stream
+ * @param remainder samples the encoder added at the end of the stream
  * @param samples   number of valid samples between the two
  * @return >= 0 if OK, AVERROR_INVALIDDATA if the tag could not be parsed or
  *         holds counts too large to be sample counts

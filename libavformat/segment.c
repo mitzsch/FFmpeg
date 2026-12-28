@@ -165,6 +165,7 @@ static int segment_mux_init(AVFormatContext *s)
     oc->io_close2          = s->io_close2;
     oc->io_open            = s->io_open;
     oc->flags              = s->flags;
+    oc->strict_std_compliance = s->strict_std_compliance;
 
     for (i = 0; i < s->nb_streams; i++) {
         AVStream *st, *ist = s->streams[i];
@@ -376,13 +377,23 @@ static int segment_end(AVFormatContext *s, int write_trailer, int is_last)
     if (!oc || !oc->pb)
         return AVERROR(EINVAL);
 
-    av_write_frame(oc, NULL); /* Flush any buffered data (fragmented mp4) */
-    if (write_trailer)
+    /* Ogg marks its last page EOS in its trailer. */
+    if (!write_trailer ||
+        !(ffofmt(oc->oformat)->flags_internal & FF_OFMT_FLAG_NO_PRE_TRAILER_FLUSH)) {
+        ret = av_write_frame(oc, NULL);
+        /* Finish pending media before rotating a shared-header output. */
+        if (ret == 0 && !write_trailer)
+            ret = av_write_frame(oc, NULL);
+    }
+    if (ret >= 0 && write_trailer)
         ret = av_write_trailer(oc);
 
-    if (ret < 0)
+    if (ret < 0) {
         av_log(s, AV_LOG_ERROR, "Failure occurred when ending segment '%s'\n",
                oc->url);
+        goto end;
+    }
+    ret = 0;
 
     if (seg->list) {
         if (seg->list_size || seg->list_type == LIST_TYPE_M3U8) {
@@ -827,6 +838,10 @@ static int seg_init(AVFormatContext *s)
         AVStream *inner_st  = oc->streams[i];
         AVStream *outer_st = s->streams[i];
         avpriv_set_pts_info(outer_st, inner_st->pts_wrap_bits, inner_st->time_base.num, inner_st->time_base.den);
+        /* Filter before cutting, so segments hold whole samples. PCM filters
+         * stay in the child, as they start over in each file. */
+        if (outer_st->codecpar->codec_id == AV_CODEC_ID_EAC3)
+            FFSWAP(struct AVBSFContext *, ffstream(outer_st)->bsfc, ffstream(inner_st)->bsfc);
     }
 
     if (oc->avoid_negative_ts > 0 && s->avoid_negative_ts < 0)
@@ -848,9 +863,14 @@ static int seg_write_header(AVFormatContext *s)
     }
 
     if (!seg->write_header_trailer || seg->header_filename) {
+        /* Write out what the muxer holds of the headers. */
+        ret = av_write_frame(oc, NULL);
+        if (ret < 0)
+            return ret;
         if (seg->header_filename) {
-            av_write_frame(oc, NULL);
-            ff_format_io_close(oc, &oc->pb);
+            ret = ff_format_io_close(oc, &oc->pb);
+            if (ret < 0)
+                return ret;
         } else {
             close_null_ctxp(&oc->pb);
             seg->is_nullctx = 0;
@@ -1038,12 +1058,8 @@ static int seg_check_bitstream(AVFormatContext *s, AVStream *st,
     if (ffofmt(oc->oformat)->check_bitstream) {
         AVStream *const ost = oc->streams[st->index];
         int ret = ffofmt(oc->oformat)->check_bitstream(oc, ost, pkt);
-        if (ret == 1) {
-            FFStream *const  sti = ffstream(st);
-            FFStream *const osti = ffstream(ost);
-             sti->bsfc = osti->bsfc;
-            osti->bsfc = NULL;
-        }
+        if (ret == 1 && ffstream(ost)->bsfc)
+            FFSWAP(struct AVBSFContext *, ffstream(st)->bsfc, ffstream(ost)->bsfc);
         return ret;
     }
     return 1;

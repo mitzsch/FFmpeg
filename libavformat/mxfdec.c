@@ -48,7 +48,6 @@
 #include <time.h>
 
 #include "libavutil/aes.h"
-#include "libavutil/attributes.h"
 #include "libavutil/avstring.h"
 #include "libavutil/mastering_display_metadata.h"
 #include "libavutil/mathematics.h"
@@ -56,6 +55,7 @@
 #include "libavcodec/bytestream.h"
 #include "libavcodec/defs.h"
 #include "libavcodec/internal.h"
+#include "libavcodec/smpte_436m.h"
 #include "libavutil/channel_layout.h"
 #include "libavutil/intreadwrite.h"
 #include "libavutil/parseutils.h"
@@ -116,6 +116,7 @@ typedef struct MXFPartition {
 } MXFPartition;
 
 typedef struct MXFMetadataSet {
+    UID key;
     UID uid;
     uint64_t partition_score;
 } MXFMetadataSet;
@@ -195,6 +196,11 @@ typedef struct {
 #define MXF_BLACK_REF_LEVEL_PRESENT (1 << 0)
 #define MXF_WHITE_REF_LEVEL_PRESENT (1 << 1)
 #define MXF_COLOR_RANGE_PRESENT     (1 << 2)
+#define MXF_COMPONENT_MAX_REF_PRESENT (1 << 3)
+#define MXF_COMPONENT_MIN_REF_PRESENT (1 << 4)
+
+#define MXF_CDCI_DESCRIPTOR_CLASS 0x28
+#define MXF_RGBA_DESCRIPTOR_CLASS 0x29
 
 typedef struct MXFDescriptor {
     MXFMetadataSet meta;
@@ -204,13 +210,14 @@ typedef struct MXFDescriptor {
     AVRational sample_rate;
     AVRational aspect_ratio;
     int width;
-    int height; /* Field height, not frame height */
+    int height; /* StoredHeight in frame or field lines, depending on FrameLayout. */
     int frame_layout; /* See MXFFrameLayout enum */
-    int video_line_map[2];
-#define MXF_FIELD_DOMINANCE_DEFAULT 0
-#define MXF_FIELD_DOMINANCE_FF 1 /* coded first, displayed first */
-#define MXF_FIELD_DOMINANCE_FL 2 /* coded first, displayed last */
+#define MXF_FIELD_DOMINANCE_FIRST  1
+#define MXF_FIELD_DOMINANCE_SECOND 2
     int field_dominance;
+    int has_field_dominance;
+    int32_t display_f2_offset;
+    int has_display_f2_offset;
     int channels;
     int bits_per_sample;
     int64_t duration; /* ContainerDuration optional property */
@@ -220,6 +227,9 @@ typedef struct MXFDescriptor {
     unsigned int color_range;
     unsigned int range_items;  ///< MXF_*_PRESENT flags of the range items that were read
     int signal_standard;
+    unsigned int rgb_depth;    ///< from the RGBA pixel layout
+    unsigned int component_max_ref;
+    unsigned int component_min_ref;
     unsigned int horiz_subsampling;
     unsigned int vert_subsampling;
     UID *file_descriptors_refs;
@@ -230,6 +240,7 @@ typedef struct MXFDescriptor {
     uint8_t *extradata;
     int extradata_size;
     enum AVPixelFormat pix_fmt;
+    char pixel_layout[16];
     UID color_primaries_ul;
     UID color_trc_ul;
     UID color_space_ul;
@@ -250,6 +261,16 @@ typedef struct MXFMCASubDescriptor {
     int mca_channel_id;
     char *language;
 } MXFMCASubDescriptor;
+
+typedef struct MXFJPEG2000SubDescriptor {
+    MXFMetadataSet meta;
+    unsigned csiz;
+    unsigned rsiz;
+    unsigned has_rsiz;
+    unsigned component_count;
+    unsigned component_depth;
+    uint8_t layout[16];
+} MXFJPEG2000SubDescriptor;
 
 typedef struct MXFFFV1SubDescriptor {
     MXFMetadataSet meta;
@@ -358,7 +379,6 @@ static const uint8_t mxf_encrypted_essence_container[]     = { 0x06,0x0e,0x2b,0x
 static const uint8_t mxf_sony_mpeg4_extradata[]            = { 0x06,0x0e,0x2b,0x34,0x04,0x01,0x01,0x01,0x0e,0x06,0x06,0x02,0x02,0x01,0x00,0x00 };
 static const uint8_t mxf_ffv1_extradata[]                  = { 0x06,0x0e,0x2b,0x34,0x01,0x01,0x01,0x0e,0x04,0x01,0x06,0x0c,0x01,0x00,0x00,0x00 }; // FFV1InitializationMetadata
 static const uint8_t mxf_avid_project_name[]               = { 0xa5,0xfb,0x7b,0x25,0xf6,0x15,0x94,0xb9,0x62,0xfc,0x37,0x17,0x49,0x2d,0x42,0xbf };
-static const uint8_t mxf_jp2k_rsiz[]                       = { 0x06,0x0e,0x2b,0x34,0x01,0x01,0x01,0x0a,0x04,0x01,0x06,0x03,0x01,0x00,0x00,0x00 };
 static const uint8_t mxf_indirect_value_utf16le[]          = { 0x4c,0x00,0x02,0x10,0x01,0x00,0x00,0x00,0x00,0x06,0x0e,0x2b,0x34,0x01,0x04,0x01,0x01 };
 static const uint8_t mxf_indirect_value_utf16be[]          = { 0x42,0x01,0x10,0x02,0x00,0x00,0x00,0x00,0x00,0x06,0x0e,0x2b,0x34,0x01,0x04,0x01,0x01 };
 static const uint8_t mxf_apple_coll_max_cll[]              = { 0x06,0x0e,0x2b,0x34,0x01,0x01,0x01,0x0e,0x0e,0x20,0x04,0x01,0x05,0x03,0x01,0x01 };
@@ -373,6 +393,10 @@ static const uint8_t mxf_mca_channel_id[]                  = { 0x06,0x0e,0x2b,0x
 static const uint8_t mxf_soundfield_group_link_id[]        = { 0x06,0x0e,0x2b,0x34,0x01,0x01,0x01,0x0e,0x01,0x03,0x07,0x01,0x06,0x00,0x00,0x00 };
 static const uint8_t mxf_mca_rfc5646_spoken_language[]     = { 0x06,0x0e,0x2b,0x34,0x01,0x01,0x01,0x0d,0x03,0x01,0x01,0x02,0x03,0x15,0x00,0x00 };
 
+static const uint8_t mxf_jpeg2000_rsiz[]                   = { 0x06,0x0e,0x2b,0x34,0x01,0x01,0x01,0x0a,0x04,0x01,0x06,0x03,0x01,0x00,0x00,0x00 };
+static const uint8_t mxf_jpeg2000_component_sizing[]       = { 0x06,0x0e,0x2b,0x34,0x01,0x01,0x01,0x0a,0x04,0x01,0x06,0x03,0x0b,0x00,0x00,0x00 };
+static const uint8_t mxf_jpeg2000_csiz[]                   = { 0x06,0x0e,0x2b,0x34,0x01,0x01,0x01,0x0a,0x04,0x01,0x06,0x03,0x0a,0x00,0x00,0x00 };
+static const uint8_t mxf_jpeg2000_layout[]                 = { 0x06,0x0e,0x2b,0x34,0x01,0x01,0x01,0x0e,0x04,0x01,0x06,0x03,0x0e,0x00,0x00,0x00 };
 static const uint8_t mxf_sub_descriptor[]                  = { 0x06,0x0e,0x2b,0x34,0x01,0x01,0x01,0x09,0x06,0x01,0x01,0x04,0x06,0x10,0x00,0x00 };
 
 static const uint8_t mxf_mastering_display_prefix[13]      = { FF_MXF_MasteringDisplay_PREFIX };
@@ -553,77 +577,54 @@ static int find_body_sid_by_absolute_offset(MXFContext *mxf, int64_t offset)
 
 static int mxf_get_eia608_packet(AVFormatContext *s, AVStream *st, AVPacket *pkt, int64_t length)
 {
-    int count = avio_rb16(s->pb);
-    int cdp_identifier, cdp_length, cdp_footer_id, ccdata_id, cc_count;
-    int line_num, sample_coding, sample_count;
-    int did, sdid, data_length;
-    int ret;
+    AVSmpte436mAncIterator iter;
+    AVSmpte436mCodedAnc coded_anc;
+    AVSmpte291mAnc8bit anc;
+    int ret, cc_count, cdp_length, min_length;
 
-    if (count > 1)
-        av_log(s, AV_LOG_WARNING, "unsupported multiple ANC packets (%d) per KLV packet\n", count);
-
-    for (int i = 0; i < count; i++) {
-        if (length < 6) {
-            av_log(s, AV_LOG_ERROR, "error reading s436m packet %"PRId64"\n", length);
-            return AVERROR_INVALIDDATA;
-        }
-        line_num = avio_rb16(s->pb);
-        avio_r8(s->pb); // wrapping type
-        sample_coding = avio_r8(s->pb);
-        sample_count = avio_rb16(s->pb);
-        length -= 6 + 8 + sample_count;
-        if (line_num != 9 && line_num != 11)
+    if (length > 0xFFFFFF) { // ST 436 only has 4-byte BER lengths
+        av_log(s, AV_LOG_ERROR, "ANC element too large for caption extraction\n");
+        return AVERROR_INVALIDDATA;
+    }
+    ret = av_get_packet(s->pb, pkt, length);
+    if (ret < 0)
+        return ret;
+    ret = av_smpte_436m_anc_iter_init(&iter, pkt->data, pkt->size);
+    if (ret < 0)
+        return ret;
+    while ((ret = av_smpte_436m_anc_iter_next(&iter, &coded_anc)) >= 0) {
+        if (av_smpte_291m_anc_8bit_decode(&anc, coded_anc.payload_sample_coding,
+                                          coded_anc.payload_sample_count,
+                                          coded_anc.payload, s) < 0)
             continue;
-        if (sample_coding == 7 || sample_coding == 8 || sample_coding == 9) {
-            av_log(s, AV_LOG_WARNING, "unsupported s436m 10 bit sample coding\n");
+        cc_count = av_smpte_291m_anc_8bit_extract_cta_708(&anc, pkt->data, s);
+        if (cc_count == AVERROR(EAGAIN))
             continue;
-        }
-        if (length < 0)
-            return AVERROR_INVALIDDATA;
-
-        avio_rb32(s->pb); // array count
-        avio_rb32(s->pb); // array elem size
-        did = avio_r8(s->pb);
-        sdid = avio_r8(s->pb);
-        data_length = avio_r8(s->pb);
-        if (did != 0x61 || sdid != 1) {
-            av_log(s, AV_LOG_WARNING, "unsupported did or sdid: %x %x\n", did, sdid);
-            continue;
-        }
-        cdp_identifier = avio_rb16(s->pb); // cdp id
-        if (cdp_identifier != 0x9669) {
-            av_log(s, AV_LOG_ERROR, "wrong cdp identifier %x\n", cdp_identifier);
-            return AVERROR_INVALIDDATA;
-        }
-        cdp_length = avio_r8(s->pb);
-        avio_r8(s->pb); // cdp_frame_rate
-        avio_r8(s->pb); // cdp_flags
-        avio_rb16(s->pb); // cdp_hdr_sequence_cntr
-        ccdata_id = avio_r8(s->pb); // ccdata_id
-        if (ccdata_id != 0x72) {
-            av_log(s, AV_LOG_ERROR, "wrong cdp data section %x\n", ccdata_id);
-            return AVERROR_INVALIDDATA;
-        }
-        cc_count = avio_r8(s->pb) & 0x1f;
-        ret = av_get_packet(s->pb, pkt, cc_count * 3);
-        if (ret < 0)
-            return ret;
-        if (cdp_length - 9 - 4 <  cc_count * 3) {
+        if (cc_count < 0)
+            return cc_count;
+        cdp_length = anc.payload[2];
+        // 7 byte header, 2 byte cc_data section header and 4 byte footer
+        min_length = 7 + 2 + cc_count * 3 + 4;
+        if (anc.payload[7] == 0x71) // time code section
+            min_length += 5;
+        if (cdp_length > anc.data_count || cdp_length < min_length) {
             av_log(s, AV_LOG_ERROR, "wrong cdp size %d cc count %d\n", cdp_length, cc_count);
             return AVERROR_INVALIDDATA;
         }
-        avio_skip(s->pb, data_length - 9 - 4 - cc_count * 3);
-        cdp_footer_id = avio_r8(s->pb);
-        if (cdp_footer_id != 0x74) {
-            av_log(s, AV_LOG_ERROR, "wrong cdp footer section %x\n", cdp_footer_id);
+        if (anc.payload[cdp_length - 4] != 0x74) {
+            av_log(s, AV_LOG_ERROR, "wrong cdp footer section %x\n", anc.payload[cdp_length - 4]);
             return AVERROR_INVALIDDATA;
         }
-        avio_rb16(s->pb); // cdp_ftr_sequence_cntr
-        avio_r8(s->pb); // packet_checksum
-        break;
+        av_shrink_packet(pkt, cc_count * 3);
+        // do not keep the memory of the whole element
+        ret = av_buffer_realloc(&pkt->buf, pkt->size + AV_INPUT_BUFFER_PADDING_SIZE);
+        if (ret < 0)
+            return ret;
+        pkt->data = pkt->buf->data;
+        return 0;
     }
 
-    return 0;
+    return ret == AVERROR_EOF ? FFERROR_REDO : ret;
 }
 
 /* XXX: use AVBitStreamFilter */
@@ -690,7 +691,9 @@ static int mxf_decrypt_triplet(AVFormatContext *s, AVPacket *pkt, KLVPacket *klv
     plaintext_size = avio_rb64(pb);
     // source klv key
     klv_decode_ber_length(pb, NULL);
-    avio_read(pb, klv->key, 16);
+    ret = ffio_read_size(pb, klv->key, 16);
+    if (ret < 0)
+        return ret;
     if (!IS_KLV_KEY(klv, mxf_essence_element_key))
         return AVERROR_INVALIDDATA;
 
@@ -707,9 +710,11 @@ static int mxf_decrypt_triplet(AVFormatContext *s, AVPacket *pkt, KLVPacket *klv
     size = klv_decode_ber_length(pb, NULL);
     if (size < 32 || size - 32 < orig_size || (int)orig_size != orig_size)
         return AVERROR_INVALIDDATA;
-    avio_read(pb, ivec, 16);
+    ret = ffio_read_size(pb, ivec, 16);
+    if (ret < 0)
+        return ret;
     ret = ffio_read_size(pb, tmpbuf, 16);
-    if (ret < 16)
+    if (ret < 0)
         return ret;
     if (mxf->aesc)
         av_aes_crypt(mxf->aesc, tmpbuf, tmpbuf, 1, ivec, 1);
@@ -1247,7 +1252,7 @@ static int mxf_read_essence_container_data(void *arg, AVIOContext *pb, int tag, 
     return 0;
 }
 
-static int mxf_read_index_entry_array(AVIOContext *pb, MXFIndexTableSegment *segment)
+static int mxf_read_index_entry_array(AVIOContext *pb, MXFIndexTableSegment *segment, int size)
 {
     int i, length;
     uint32_t nb_index_entries;
@@ -1262,6 +1267,9 @@ static int mxf_read_index_entry_array(AVIOContext *pb, MXFIndexTableSegment *seg
 
     length = avio_rb32(pb);
     if(segment->nb_index_entries && length < 11)
+        return AVERROR_INVALIDDATA;
+    /* 2-byte local lengths can be too small for the array (Avid) */
+    if (segment->meta.key[5] == 0x13 && 8 + (int64_t)segment->nb_index_entries * length > size)
         return AVERROR_INVALIDDATA;
 
     if (!FF_ALLOC_TYPED_ARRAY(segment->temporal_offset_entries, segment->nb_index_entries) ||
@@ -1302,7 +1310,7 @@ static int mxf_read_index_table_segment(void *arg, AVIOContext *pb, int tag, int
         break;
     case 0x3F0A:
         av_log(NULL, AV_LOG_TRACE, "IndexEntryArray found\n");
-        return mxf_read_index_entry_array(pb, segment);
+        return mxf_read_index_entry_array(pb, segment, size);
     case 0x3F0B:
         segment->index_edit_rate.num = avio_rb32(pb);
         segment->index_edit_rate.den = avio_rb32(pb);
@@ -1324,30 +1332,37 @@ static int mxf_read_index_table_segment(void *arg, AVIOContext *pb, int tag, int
     return 0;
 }
 
-static void mxf_read_pixel_layout(AVIOContext *pb, MXFDescriptor *descriptor)
+static void mxf_read_pixel_layout(AVIOContext *pb, MXFDescriptor *descriptor, int size)
 {
-    int code, value, ofs = 0;
-    char layout[16] = {0}; /* not for printing, may end up not terminated on purpose */
+    unsigned depth[3] = { 0 };
+    unsigned xyz_depth = 0;
+    char *layout = descriptor->pixel_layout;
 
-    do {
-        code = avio_r8(pb);
-        value = avio_r8(pb);
+    memset(layout, 0, sizeof(descriptor->pixel_layout));
+    for (int i = 0; i < sizeof(descriptor->pixel_layout) && i + 1 < size; i += 2) {
+        int code = avio_r8(pb);
+        int value = avio_r8(pb);
         av_log(NULL, AV_LOG_TRACE, "pixel layout: code %#x\n", code);
-
-        if (ofs <= 14) {
-            layout[ofs++] = code;
-            layout[ofs++] = value;
-        } else
-            break;  /* don't read byte by byte on sneaky files filled with lots of non-zeroes */
-    } while (code != 0); /* SMPTE 377M E.2.46 */
-
+        layout[i] = code;
+        layout[i + 1] = value;
+        switch (code) {
+        case 'R': case 'r': depth[0] += value; break;
+        case 'G': case 'g': depth[1] += value; break;
+        case 'B': case 'b': depth[2] += value; break;
+        case 0xD8: case 0xD9: case 0xDA:
+            xyz_depth = FFMAX(xyz_depth, value);
+            break;
+        }
+        if (!code)
+            break;
+    }
+    descriptor->rgb_depth = FFMAX(xyz_depth, FFMAX3(depth[0], depth[1], depth[2]));
     ff_mxf_decode_pixel_layout(layout, &descriptor->pix_fmt);
 }
 
 static int mxf_read_generic_descriptor(void *arg, AVIOContext *pb, int tag, int size, UID uid, int64_t klv_offset)
 {
     MXFDescriptor *descriptor = arg;
-    int entry_count, entry_size;
 
     switch(tag) {
     case 0x3F01:
@@ -1377,21 +1392,6 @@ static int mxf_read_generic_descriptor(void *arg, AVIOContext *pb, int tag, int 
     case 0x320C:
         descriptor->frame_layout = avio_r8(pb);
         break;
-    case 0x320D:
-        entry_count = avio_rb32(pb);
-        entry_size = avio_rb32(pb);
-        if (entry_size == 4) {
-            if (entry_count > 0)
-                descriptor->video_line_map[0] = avio_rb32(pb);
-            else
-                descriptor->video_line_map[0] = 0;
-            if (entry_count > 1)
-                descriptor->video_line_map[1] = avio_rb32(pb);
-            else
-                descriptor->video_line_map[1] = 0;
-        } else
-            av_log(NULL, AV_LOG_WARNING, "VideoLineMap element size %d currently not supported\n", entry_size);
-        break;
     case 0x320E:
         descriptor->aspect_ratio.num = avio_rb32(pb);
         descriptor->aspect_ratio.den = avio_rb32(pb);
@@ -1401,6 +1401,11 @@ static int mxf_read_generic_descriptor(void *arg, AVIOContext *pb, int tag, int 
         break;
     case 0x3212:
         descriptor->field_dominance = avio_r8(pb);
+        descriptor->has_field_dominance = 1;
+        break;
+    case 0x3217:
+        descriptor->display_f2_offset = avio_rb32(pb);
+        descriptor->has_display_f2_offset = 1;
         break;
     case 0x3219:
         avio_read(pb, descriptor->color_primaries_ul, 16);
@@ -1446,7 +1451,19 @@ static int mxf_read_generic_descriptor(void *arg, AVIOContext *pb, int tag, int 
         descriptor->bits_per_sample = avio_rb32(pb);
         break;
     case 0x3401:
-        mxf_read_pixel_layout(pb, descriptor);
+        mxf_read_pixel_layout(pb, descriptor, size);
+        break;
+    case 0x3406:
+        if (size != 4)
+            break;
+        descriptor->component_max_ref = avio_rb32(pb);
+        descriptor->range_items |= MXF_COMPONENT_MAX_REF_PRESENT;
+        break;
+    case 0x3407:
+        if (size != 4)
+            break;
+        descriptor->component_min_ref = avio_rb32(pb);
+        descriptor->range_items |= MXF_COMPONENT_MIN_REF_PRESENT;
         break;
     default:
         /* Private uid used by SONY C0023S01.mxf */
@@ -1460,12 +1477,6 @@ static int mxf_read_generic_descriptor(void *arg, AVIOContext *pb, int tag, int 
                 return AVERROR(ENOMEM);
             descriptor->extradata_size = size;
             avio_read(pb, descriptor->extradata, size);
-        }
-        if (IS_KLV_KEY(uid, mxf_jp2k_rsiz)) {
-            uint32_t rsiz = avio_rb16(pb);
-            if (rsiz == AV_PROFILE_JPEG2000_DCINEMA_2K ||
-                rsiz == AV_PROFILE_JPEG2000_DCINEMA_4K)
-                descriptor->pix_fmt = AV_PIX_FMT_XYZ12;
         }
         if (IS_KLV_KEY(uid, mxf_mastering_display_prefix)) {
             if (!descriptor->mastering) {
@@ -1616,6 +1627,37 @@ static int mxf_match_uid(const UID key, const uint8_t uid_prefix[], int len)
     return 1;
 }
 
+static int mxf_read_jpeg2000_sub_descriptor(void *arg, AVIOContext *pb, int tag, int size, UID uid, int64_t klv_offset)
+{
+    MXFJPEG2000SubDescriptor *descriptor = arg;
+
+    if (IS_KLV_KEY(uid, mxf_jpeg2000_csiz)) {
+        descriptor->csiz = avio_rb16(pb);
+    } else if (IS_KLV_KEY(uid, mxf_jpeg2000_rsiz)) {
+        descriptor->rsiz = avio_rb16(pb);
+        descriptor->has_rsiz = 1;
+    } else if (size >= 11 && IS_KLV_KEY(uid, mxf_jpeg2000_component_sizing)) {
+        unsigned count = avio_rb32(pb);
+        unsigned item_size = avio_rb32(pb);
+        unsigned depth;
+
+        if (item_size != 3 || (size - 8) % 3 || count != (size - 8) / 3)
+            return 0;
+        depth = 0;
+        for (unsigned i = 0; i < count; i++) {
+            unsigned component_depth = (avio_r8(pb) & 0x7f) + 1;
+
+            depth = FFMAX(depth, component_depth);
+            avio_skip(pb, 2);
+        }
+        descriptor->component_count = count;
+        descriptor->component_depth = depth;
+    } else if (mxf_match_uid(uid, mxf_jpeg2000_layout, sizeof(mxf_jpeg2000_layout))) {
+        avio_read(pb, descriptor->layout, 16);
+    }
+    return 0;
+}
+
 static const MXFCodecUL *mxf_get_codec_ul(const MXFCodecUL *uls, UID *uid)
 {
     while (uls->uid[0]) {
@@ -1724,8 +1766,8 @@ static const MXFChannelOrderingUL mxf_channel_ordering[] = {
     { { 0x06,0x0e,0x2b,0x34,0x04,0x01,0x01,0x0d,0x03,0x02,0x01,0x0b,0x00,0x00,0x00,0x00 }, AV_CHAN_FRONT_LEFT_OF_CENTER,  AV_AUDIO_SERVICE_TYPE_MAIN }, // Left Center
     { { 0x06,0x0e,0x2b,0x34,0x04,0x01,0x01,0x0d,0x03,0x02,0x01,0x0c,0x00,0x00,0x00,0x00 }, AV_CHAN_FRONT_RIGHT_OF_CENTER, AV_AUDIO_SERVICE_TYPE_MAIN }, // Right Center
     { { 0x06,0x0e,0x2b,0x34,0x04,0x01,0x01,0x0d,0x03,0x02,0x01,0x0d,0x00,0x00,0x00,0x00 }, AV_CHAN_BACK_CENTER,           AV_AUDIO_SERVICE_TYPE_MAIN }, // Center Surround
-    { { 0x06,0x0e,0x2b,0x34,0x04,0x01,0x01,0x0d,0x03,0x02,0x01,0x0e,0x00,0x00,0x00,0x00 }, AV_CHAN_FRONT_CENTER,          AV_AUDIO_SERVICE_TYPE_VISUALLY_IMPAIRED }, // Hearing impaired audio channel
-    { { 0x06,0x0e,0x2b,0x34,0x04,0x01,0x01,0x0d,0x03,0x02,0x01,0x0f,0x00,0x00,0x00,0x00 }, AV_CHAN_FRONT_CENTER,          AV_AUDIO_SERVICE_TYPE_HEARING_IMPAIRED }, // Visually impaired narrative audio channel
+    { { 0x06,0x0e,0x2b,0x34,0x04,0x01,0x01,0x0d,0x03,0x02,0x01,0x0e,0x00,0x00,0x00,0x00 }, AV_CHAN_FRONT_CENTER,          AV_AUDIO_SERVICE_TYPE_HEARING_IMPAIRED }, // Hearing impaired audio channel
+    { { 0x06,0x0e,0x2b,0x34,0x04,0x01,0x01,0x0d,0x03,0x02,0x01,0x0f,0x00,0x00,0x00,0x00 }, AV_CHAN_FRONT_CENTER,          AV_AUDIO_SERVICE_TYPE_VISUALLY_IMPAIRED }, // Visually impaired narrative audio channel
     { { 0x06,0x0e,0x2b,0x34,0x04,0x01,0x01,0x0d,0x03,0x02,0x01,0x20,0x03,0x00,0x00,0x00 }, AV_CHAN_STEREO_LEFT,           AV_AUDIO_SERVICE_TYPE_MAIN }, // Left Total
     { { 0x06,0x0e,0x2b,0x34,0x04,0x01,0x01,0x0d,0x03,0x02,0x01,0x20,0x04,0x00,0x00,0x00 }, AV_CHAN_STEREO_RIGHT,          AV_AUDIO_SERVICE_TYPE_MAIN }, // Right Total
     { { 0x06,0x0e,0x2b,0x34,0x04,0x01,0x01,0x0d,0x03,0x02,0x01,0x30,0x01,0x01,0x00,0x00 }, AV_CHAN_TOP_FRONT_LEFT,        AV_AUDIO_SERVICE_TYPE_MAIN }, // Left Height
@@ -2538,12 +2580,47 @@ static int mxf_add_metadata_stream(MXFContext *mxf, MXFTrack *track)
     return 0;
 }
 
-static enum AVColorRange mxf_get_color_range(MXFContext *mxf, MXFDescriptor *descriptor)
+static enum AVColorRange mxf_get_color_range(MXFContext *mxf, MXFDescriptor *descriptor,
+                                            enum AVCodecID codec_id, const MXFCodecUL *codec_ul)
 {
     unsigned depth = descriptor->component_depth;
     unsigned black = descriptor->black_ref_level;
     unsigned white = descriptor->white_ref_level;
     unsigned range = descriptor->color_range;
+
+    if (descriptor->rgb_depth ||
+        descriptor->range_items & (MXF_COMPONENT_MAX_REF_PRESENT | MXF_COMPONENT_MIN_REF_PRESENT)) {
+        /* RGBA range metadata, absent items default to 255 and 0 */
+        unsigned rgb_depth = descriptor->rgb_depth;
+        unsigned max_ref = descriptor->range_items & MXF_COMPONENT_MAX_REF_PRESENT ?
+                           descriptor->component_max_ref : 255;
+        unsigned min_ref = descriptor->component_min_ref;
+        if (!rgb_depth || rgb_depth >= 31)
+            return AVCOL_RANGE_UNSPECIFIED;
+        /* Legacy 16-bit FFV1 layouts are ambiguous unless the coding label
+         * identifies an integer-only version. */
+        if (rgb_depth == 16 && codec_id == AV_CODEC_ID_FFV1 &&
+            !(codec_ul->id == AV_CODEC_ID_FFV1 && codec_ul->uid[14] <= 4) &&
+            min_ref == 0 && max_ref == 65535)
+            return AVCOL_RANGE_UNSPECIFIED;
+        /* the defaults only describe 8-bit components */
+        if (!(descriptor->range_items & (MXF_COMPONENT_MAX_REF_PRESENT | MXF_COMPONENT_MIN_REF_PRESENT)) &&
+            rgb_depth != 8)
+            return AVCOL_RANGE_UNSPECIFIED;
+        if (min_ref == 0 && max_ref == (1U << rgb_depth) - 1)
+            return AVCOL_RANGE_JPEG;
+        if (rgb_depth >= 8 &&
+            min_ref == 16 << (rgb_depth - 8) && max_ref == 235 << (rgb_depth - 8))
+            return AVCOL_RANGE_MPEG;
+        /* ST 2019-4 Table 7 gives peak excursions for DNxHD. */
+        if (codec_id == AV_CODEC_ID_DNXHD &&
+            ((rgb_depth == 10 && min_ref == 4  && max_ref == 1019) ||
+             (rgb_depth == 12 && min_ref == 16 && max_ref == 4079)))
+            return AVCOL_RANGE_MPEG;
+        avpriv_request_sample(mxf->fc, "Unrecognized RGBA color range (min %u, max %u, depth %u)",
+                              min_ref, max_ref, rgb_depth);
+        return AVCOL_RANGE_UNSPECIFIED;
+    }
 
     /* CDCI range metadata */
     if (!descriptor->range_items || !depth)
@@ -2661,8 +2738,9 @@ static int parse_mca_labels(MXFContext *mxf, MXFTrack *source_track, MXFDescript
                 if (target_channel == 0 && descriptor->channels == 1)
                     target_channel = 1;
                 if (target_channel <= 0 || target_channel > descriptor->channels) {
-                    av_log(mxf->fc, AV_LOG_ERROR, "AudioChannelLabelSubDescriptor has invalid MCA channel ID %d\n", target_channel);
-                    return AVERROR_INVALIDDATA;
+                    av_log(mxf->fc, AV_LOG_WARNING, "AudioChannelLabelSubDescriptor has %s MCA channel ID, channel not mapped\n",
+                           target_channel ? "an invalid" : "no");
+                    break; // the language does not depend on the channel ID
                 }
                 ch_layout->u.map[target_channel - 1].id = channel_ordering->channel;
                 if (service_type == AV_AUDIO_SERVICE_TYPE_NB)
@@ -2717,6 +2795,110 @@ static int parse_mca_labels(MXFContext *mxf, MXFTrack *source_track, MXFDescript
         return ret;
 
     return 0;
+}
+
+static enum AVFieldOrder mxf_get_field_order(const MXFDescriptor *descriptor,
+                                             enum AVCodecID codec_id, int height)
+{
+    int first = descriptor->has_field_dominance ? descriptor->field_dominance :
+                                                 MXF_FIELD_DOMINANCE_FIRST;
+    int field1_is_top;
+
+    /* RDD 44 Table 6 defines ProRes interlace order through DisplayF2Offset. */
+    if (codec_id == AV_CODEC_ID_PRORES && descriptor->frame_layout == SeparateFields &&
+        descriptor->has_display_f2_offset &&
+        (descriptor->display_f2_offset == 0 || descriptor->display_f2_offset == -1))
+        return descriptor->display_f2_offset ? AV_FIELD_BB : AV_FIELD_TT;
+
+    if (first != MXF_FIELD_DOMINANCE_FIRST && first != MXF_FIELD_DOMINANCE_SECOND)
+        return AV_FIELD_UNKNOWN;
+
+    /* Report the order of the stored raster. StoredF2Offset only changes
+     * which field is upper in the sampled rectangle (ST 377-1 G.2.18). */
+    field1_is_top = 1;
+    if (codec_id == AV_CODEC_ID_DVVIDEO && (height == 480 || height == 576))
+        field1_is_top = 0; // SD DV starts with field 2 (ST 314).
+
+    return (first == MXF_FIELD_DOMINANCE_FIRST) == field1_is_top ?
+           AV_FIELD_TT : AV_FIELD_BB;
+}
+
+static const MXFJPEG2000SubDescriptor *mxf_get_jpeg2000_subdescriptor(MXFContext *mxf,
+                                                                     const MXFDescriptor *descriptor)
+{
+    for (int i = 0; i < descriptor->sub_descriptors_count; i++) {
+        const MXFJPEG2000SubDescriptor *sub =
+            mxf_resolve_strong_ref(mxf, &descriptor->sub_descriptors_refs[i], JPEG2000SubDescriptor);
+        if (sub)
+            return sub;
+    }
+    return NULL;
+}
+
+static enum AVPixelFormat mxf_get_full_resolution_pixel_format(MXFContext *mxf,
+                                                              const MXFDescriptor *descriptor,
+                                                              const MXFJPEG2000SubDescriptor *sub)
+{
+    const uint8_t *layout = (const uint8_t *)descriptor->pixel_layout;
+    unsigned int depth = 0;
+    int i;
+
+    if (descriptor->meta.key[14] == MXF_RGBA_DESCRIPTOR_CLASS) {
+        uint8_t component[3];
+        unsigned int n = 0;
+
+        /* Fill bits do not change the order of the coded components. */
+        for (i = 0; i < sizeof(descriptor->pixel_layout) && layout[i]; i += 2) {
+            if (layout[i] == 'F')
+                continue;
+            if (n == FF_ARRAY_ELEMS(component) || !layout[i + 1])
+                return AV_PIX_FMT_NONE;
+            depth = FFMAX(depth, layout[i + 1]);
+            component[n++] = layout[i];
+        }
+        if (n != FF_ARRAY_ELEMS(component))
+            return AV_PIX_FMT_NONE;
+
+        /* ST 429-4 uses these codes for 12-bit cinema essence. */
+        if (component[0] == 0xD8 && component[1] == 0xD9 && component[2] == 0xDA &&
+            depth <= 12)
+            return AV_PIX_FMT_XYZ12;
+        if (component[0] == 'R' && component[1] == 'G' && component[2] == 'B' &&
+            depth <= 16)
+            return depth <= 8 ? AV_PIX_FMT_RGB24 : AV_PIX_FMT_RGB48;
+        if (component[0] == 'B' && component[1] == 'G' && component[2] == 'R' &&
+            depth <= 16)
+            return depth <= 8 ? AV_PIX_FMT_BGR24 : AV_PIX_FMT_BGR48;
+
+        return AV_PIX_FMT_NONE;
+    }
+
+    /* CDCI vertical subsampling defaults to 1 when absent. */
+    if (descriptor->meta.key[14] != MXF_CDCI_DESCRIPTOR_CLASS ||
+        descriptor->horiz_subsampling != 1 || descriptor->vert_subsampling > 1)
+        return AV_PIX_FMT_NONE;
+
+    /* Older FFmpeg muxers wrapped RGB and XYZ essence in CDCI, without a J2CLayout. */
+    if (!sub || sub->layout[0] != 'Y' || sub->layout[2] != 'U' || sub->layout[4] != 'V' ||
+        sub->layout[6] || !sub->layout[1] || !sub->layout[3] || !sub->layout[5])
+        return AV_PIX_FMT_NONE;
+
+    depth = FFMAX3(sub->layout[1], sub->layout[3], sub->layout[5]);
+    switch (depth) {
+    case  7:
+    case  8: return AV_PIX_FMT_YUV444P;
+    case  9: return AV_PIX_FMT_YUV444P9;
+    case 10: return AV_PIX_FMT_YUV444P10;
+    case 11:
+    case 12: return AV_PIX_FMT_YUV444P12;
+    case 13:
+    case 14: return AV_PIX_FMT_YUV444P14;
+    case 15:
+    case 16: return AV_PIX_FMT_YUV444P16;
+    default:
+        avpriv_request_sample(mxf->fc, "JPEG 2000 YUV 4:4:4 depth %u", depth);
+        return AV_PIX_FMT_NONE;
+    }
 }
 
 static int mxf_parse_structural_metadata(MXFContext *mxf)
@@ -2948,7 +3130,11 @@ static int mxf_parse_structural_metadata(MXFContext *mxf)
             if (st->codecpar->codec_id == AV_CODEC_ID_NONE)
                 st->codecpar->codec_id = container_ul->id;
             st->codecpar->width = descriptor->width;
-            st->codecpar->height = descriptor->height; /* Field height, not frame height */
+            st->codecpar->height = descriptor->height;
+            av_log(mxf->fc, AV_LOG_DEBUG, "FrameLayout: %d\n", descriptor->frame_layout);
+            if (descriptor->has_field_dominance)
+                av_log(mxf->fc, AV_LOG_DEBUG, "FieldDominance: %d\n",
+                       descriptor->field_dominance);
             switch (descriptor->frame_layout) {
                 case FullFrame:
                     st->codecpar->field_order = AV_FIELD_PROGRESSIVE;
@@ -2959,54 +3145,17 @@ static int mxf_parse_structural_metadata(MXFContext *mxf)
                     break; /* The correct thing to do here is fall through, but by breaking we might be
                               able to decode some streams at half the vertical resolution, rather than not al all.
                               It's also for compatibility with the old behavior. */
-                case MixedFields:
-                    break;
                 case SegmentedFrame:
+                    /* ST 377-1 G.2.7: StoredHeight is the frame height. */
                     st->codecpar->field_order = AV_FIELD_PROGRESSIVE;
-                    av_fallthrough;
+                    break;
                 case SeparateFields:
-                    av_log(mxf->fc, AV_LOG_DEBUG, "video_line_map: (%d, %d), field_dominance: %d\n",
-                           descriptor->video_line_map[0], descriptor->video_line_map[1],
-                           descriptor->field_dominance);
-                    if ((descriptor->video_line_map[0] > 0) && (descriptor->video_line_map[1] > 0)) {
-                        /* Detect coded field order from VideoLineMap:
-                         *  (even, even) => bottom field coded first
-                         *  (even, odd)  => top field coded first
-                         *  (odd, even)  => top field coded first
-                         *  (odd, odd)   => bottom field coded first
-                         */
-                        if ((descriptor->video_line_map[0] + descriptor->video_line_map[1]) % 2) {
-                            switch (descriptor->field_dominance) {
-                                case MXF_FIELD_DOMINANCE_DEFAULT:
-                                case MXF_FIELD_DOMINANCE_FF:
-                                    st->codecpar->field_order = AV_FIELD_TT;
-                                    break;
-                                case MXF_FIELD_DOMINANCE_FL:
-                                    st->codecpar->field_order = AV_FIELD_TB;
-                                    break;
-                                default:
-                                    avpriv_request_sample(mxf->fc,
-                                                          "Field dominance %d support",
-                                                          descriptor->field_dominance);
-                            }
-                        } else {
-                            switch (descriptor->field_dominance) {
-                                case MXF_FIELD_DOMINANCE_DEFAULT:
-                                case MXF_FIELD_DOMINANCE_FF:
-                                    st->codecpar->field_order = AV_FIELD_BB;
-                                    break;
-                                case MXF_FIELD_DOMINANCE_FL:
-                                    st->codecpar->field_order = AV_FIELD_BT;
-                                    break;
-                                default:
-                                    avpriv_request_sample(mxf->fc,
-                                                          "Field dominance %d support",
-                                                          descriptor->field_dominance);
-                            }
-                        }
-                    }
-                    /* Turn field height into frame height. */
                     st->codecpar->height *= 2;
+                    av_fallthrough;
+                case MixedFields:
+                    st->codecpar->field_order = mxf_get_field_order(descriptor,
+                                                                  st->codecpar->codec_id,
+                                                                  st->codecpar->height);
                     break;
                 default:
                     av_log(mxf->fc, AV_LOG_INFO, "Unknown frame layout type: %d\n", descriptor->frame_layout);
@@ -3041,7 +3190,18 @@ static int mxf_parse_structural_metadata(MXFContext *mxf)
                 }
             }
 
-            if (st->codecpar->codec_id == AV_CODEC_ID_RAWVIDEO) {
+            if (st->codecpar->codec_id == AV_CODEC_ID_JPEG2000) {
+                const MXFJPEG2000SubDescriptor *sub = mxf_get_jpeg2000_subdescriptor(mxf, descriptor);
+
+                /* Full-resolution codestream components need a color interpretation. */
+                st->codecpar->format = mxf_get_full_resolution_pixel_format(mxf, descriptor, sub);
+                if (sub) {
+                    if (sub->has_rsiz)
+                        st->codecpar->profile = sub->rsiz;
+                    if (sub->csiz && sub->component_count == sub->csiz)
+                        st->codecpar->bits_per_raw_sample = sub->component_depth;
+                }
+            } else if (st->codecpar->codec_id == AV_CODEC_ID_RAWVIDEO) {
                 st->codecpar->format = descriptor->pix_fmt;
                 if (st->codecpar->format == AV_PIX_FMT_NONE) {
                     pix_fmt_ul = mxf_get_codec_ul(ff_mxf_pixel_format_uls,
@@ -3071,7 +3231,7 @@ static int mxf_parse_structural_metadata(MXFContext *mxf)
             }
             if (descriptor->aspect_ratio.num && descriptor->aspect_ratio.den)
                 sti->display_aspect_ratio = descriptor->aspect_ratio;
-            st->codecpar->color_range     = mxf_get_color_range(mxf, descriptor);
+            st->codecpar->color_range     = mxf_get_color_range(mxf, descriptor, st->codecpar->codec_id, codec_ul);
             st->codecpar->color_primaries = mxf_get_codec_ul(ff_mxf_color_primaries_uls, &descriptor->color_primaries_ul)->id;
             st->codecpar->color_trc       = mxf_get_codec_ul(ff_mxf_color_trc_uls, &descriptor->color_trc_ul)->id;
             st->codecpar->color_space     = mxf_get_codec_ul(ff_mxf_color_space_uls, &descriptor->color_space_ul)->id;
@@ -3340,6 +3500,7 @@ static const MXFMetadataReadTableEntry mxf_metadata_read_table[] = {
     { { 0x06,0x0e,0x2b,0x34,0x02,0x53,0x01,0x01,0x0d,0x01,0x01,0x01,0x01,0x01,0x48,0x00 }, mxf_read_generic_descriptor, sizeof(MXFDescriptor), Descriptor }, /* Wave */
     { { 0x06,0x0e,0x2b,0x34,0x02,0x53,0x01,0x01,0x0d,0x01,0x01,0x01,0x01,0x01,0x47,0x00 }, mxf_read_generic_descriptor, sizeof(MXFDescriptor), Descriptor }, /* AES3 */
     { { 0x06,0x0e,0x2b,0x34,0x02,0x53,0x01,0x01,0x0d,0x01,0x01,0x01,0x01,0x01,0x51,0x00 }, mxf_read_generic_descriptor, sizeof(MXFDescriptor), Descriptor }, /* MPEG2VideoDescriptor */
+    { { 0x06,0x0e,0x2b,0x34,0x02,0x53,0x01,0x01,0x0d,0x01,0x01,0x01,0x01,0x01,0x5a,0x00 }, mxf_read_jpeg2000_sub_descriptor, sizeof(MXFJPEG2000SubDescriptor), JPEG2000SubDescriptor },
     { { 0x06,0x0e,0x2b,0x34,0x02,0x53,0x01,0x01,0x0d,0x01,0x01,0x01,0x01,0x01,0x5b,0x00 }, mxf_read_generic_descriptor, sizeof(MXFDescriptor), Descriptor }, /* VBI - SMPTE 436M */
     { { 0x06,0x0e,0x2b,0x34,0x02,0x53,0x01,0x01,0x0d,0x01,0x01,0x01,0x01,0x01,0x5c,0x00 }, mxf_read_generic_descriptor, sizeof(MXFDescriptor), Descriptor }, /* VANC/VBI - SMPTE 436M */
     { { 0x06,0x0e,0x2b,0x34,0x02,0x53,0x01,0x01,0x0d,0x01,0x01,0x01,0x01,0x01,0x5e,0x00 }, mxf_read_generic_descriptor, sizeof(MXFDescriptor), Descriptor }, /* MPEG2AudioDescriptor */
@@ -3354,6 +3515,7 @@ static const MXFMetadataReadTableEntry mxf_metadata_read_table[] = {
     { { 0x06,0x0e,0x2b,0x34,0x02,0x53,0x01,0x01,0x0d,0x01,0x01,0x01,0x01,0x01,0x0c,0x00 }, mxf_read_pulldown_component, sizeof(MXFPulldownComponent), PulldownComponent },
     { { 0x06,0x0e,0x2b,0x34,0x02,0x53,0x01,0x01,0x0d,0x01,0x04,0x01,0x02,0x02,0x00,0x00 }, mxf_read_cryptographic_context, sizeof(MXFCryptoContext), CryptoContext },
     { { 0x06,0x0e,0x2b,0x34,0x02,0x53,0x01,0x01,0x0d,0x01,0x02,0x01,0x01,0x10,0x01,0x00 }, mxf_read_index_table_segment, sizeof(MXFIndexTableSegment), IndexTableSegment },
+    { { 0x06,0x0e,0x2b,0x34,0x02,0x13,0x01,0x01,0x0d,0x01,0x02,0x01,0x01,0x10,0x01,0x00 }, mxf_read_index_table_segment, sizeof(MXFIndexTableSegment), IndexTableSegment }, /* BER local lengths */
     { { 0x06,0x0e,0x2b,0x34,0x02,0x53,0x01,0x01,0x0d,0x01,0x01,0x01,0x01,0x01,0x23,0x00 }, mxf_read_essence_container_data, sizeof(MXFEssenceContainerData), EssenceContainerData },
     { { 0x06,0x0E,0x2B,0x34,0x01,0x01,0x01,0x02,0x03,0x01,0x02,0x10,0x01,0x00,0x00,0x00 } }, /* KLV fill, skip */
 };
@@ -3379,24 +3541,27 @@ static int mxf_read_local_tags(MXFContext *mxf, KLVPacket *klv, MXFMetadataReadF
     uint64_t klv_end = avio_tell(pb) + klv->length;
     MXFMetadataSet *meta;
     void *ctx;
+    int ber = klv->key[5] == 0x13; /* BER local lengths instead of 2 bytes */
 
     if (ctx_size) {
         meta = av_mallocz(ctx_size);
         if (!meta)
             return AVERROR(ENOMEM);
         ctx  = meta;
+        memcpy(meta->key, klv->key, sizeof(meta->key));
         mxf_metadataset_init(meta, type, mxf->current_partition);
     } else {
         meta = NULL;
         ctx  = mxf;
     }
-    while (avio_tell(pb) + 4ULL < klv_end && !avio_feof(pb)) {
+    while (avio_tell(pb) + 4ULL - ber < klv_end && !avio_feof(pb)) {
         int ret;
         int tag = avio_rb16(pb);
-        int size = avio_rb16(pb); /* KLV specified by 0x53 */
+        int64_t size = ber ? klv_decode_ber_length(pb, NULL) : avio_rb16(pb);
         int64_t next = avio_tell(pb);
         UID uid = {0};
-        if (next < 0 || next > INT64_MAX - size) {
+        if (size < 0 || size > INT_MAX || next < 0 || next > INT64_MAX - size ||
+            (ber && (!size || next + size > klv_end))) {
             if (meta) {
                 mxf_free_metadataset(&meta, type);
             }
@@ -3404,7 +3569,7 @@ static int mxf_read_local_tags(MXFContext *mxf, KLVPacket *klv, MXFMetadataReadF
         }
         next += size;
 
-        av_log(mxf->fc, AV_LOG_TRACE, "local tag %#04x size %d\n", tag, size);
+        av_log(mxf->fc, AV_LOG_TRACE, "local tag %#04x size %"PRId64"\n", tag, size);
         if (!size) { /* ignore empty tag, needed for some files with empty UMID tag */
             av_log(mxf->fc, AV_LOG_ERROR, "local tag %#04x with 0 size\n", tag);
             continue;
@@ -3430,15 +3595,16 @@ static int mxf_read_local_tags(MXFContext *mxf, KLVPacket *klv, MXFMetadataReadF
         }
 
         /* Accept the 64k local set limit being exceeded (Avid). Don't accept
-         * it extending past the end of the KLV though (zzuf5.mxf). */
-        if (avio_tell(pb) > klv_end) {
+         * it extending past the end of the KLV though (zzuf5.mxf).
+         * BER lengths have no such limit, so they must cover the whole value. */
+        if (avio_tell(pb) > (ber ? next : klv_end)) {
             if (meta) {
                 mxf_free_metadataset(&meta, type);
             }
 
             av_log(mxf->fc, AV_LOG_ERROR,
-                   "local tag %#04x extends past end of local set @ %#"PRIx64"\n",
-                   tag, klv->offset);
+                   "local tag %#04x extends past end of %s @ %#"PRIx64"\n",
+                   tag, ber ? "its length" : "local set", klv->offset);
             return AVERROR_INVALIDDATA;
         } else if (avio_tell(pb) <= next)   /* only seek forward, else this can loop for a long time */
             avio_seek(pb, next, SEEK_SET);
@@ -3469,7 +3635,7 @@ static int mxf_parse_klv(MXFContext *mxf, KLVPacket klv, MXFMetadataReadFunc *re
 {
     AVFormatContext *s = mxf->fc;
     int res;
-    if (klv.key[5] == 0x53) {
+    if (klv.key[5] == 0x53 || klv.key[5] == 0x13) {
         res = mxf_read_local_tags(mxf, &klv, read, ctx_size, type);
     } else {
         uint64_t next = avio_tell(s->pb) + klv.length;
@@ -4177,6 +4343,10 @@ static int mxf_read_packet(AVFormatContext *s, AVPacket *pkt)
             } else if (mxf->eia608_extract &&
                        s->streams[index]->codecpar->codec_id == AV_CODEC_ID_EIA_608) {
                 ret = mxf_get_eia608_packet(s, s->streams[index], pkt, klv.length);
+                if (ret == FFERROR_REDO) { // no captions in this element
+                    track->sample_count++;
+                    return ret;
+                }
                 if (ret < 0) {
                     mxf->current_klv_data = (KLVPacket){{0}};
                     return ret;

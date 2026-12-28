@@ -73,6 +73,22 @@ Initialization of amf encoder occurs in this order:
 2) trying to initialize through dx9(only windows)
 3) trying to initialize through vulkan
 
+An AMF device can also be derived from an existing Vulkan device. AMF requires the
+@code{VK_KHR_get_physical_device_properties2} and @code{VK_KHR_surface} instance
+extensions and the @code{VK_KHR_swapchain} device extension, which are not enabled
+by default; enable them through the Vulkan device options:
+@example
+ffmpeg -init_hw_device vulkan=vk,instance_extensions=VK_KHR_get_physical_device_properties2+VK_KHR_surface,device_extensions=VK_KHR_swapchain \
+       -init_hw_device amf=amf@@vk ...
+@end example
+If the Vulkan device uses custom queue lock callbacks, they must allow
+holding the locks of several queues at the same time; a single
+non-recursive mutex shared between queues cannot be used.
+Some AMF runtimes cannot use Vulkan devices whose queues were created with
+nonzero creation flags, such as internally synchronized queues; Vulkan devices
+with reduced queue counts (e.g. created with @code{limit_queues}) should not
+be used for derivation.
+
 To use h.264(AMD VCE) encoder on linux amdgru-pro version 19.20+ and amf-amdgpu-pro
 package(amdgru-pro contains, but does not install automatically) are required.
 
@@ -578,6 +594,8 @@ library:
 @item Delphine Software International CIN @tab   @tab X
     @tab Multimedia format used by Delphine Software games.
 @item Digital Speech Standard (DSS) @tab   @tab X
+@item Digital Speech Standard Pro (DS2) @tab   @tab X
+    @tab Olympus dictation format; SP (12000 Hz) and QP (16000 Hz) CELP modes.
 @item CD+G                      @tab   @tab X
     @tab Video format used by CD+G karaoke disks
 @item Phantom Cine              @tab   @tab X
@@ -596,7 +614,7 @@ library:
 @item DFA                       @tab   @tab X
     @tab This format is used in Chronomaster game
 @item DirectDraw Surface        @tab   @tab X
-@item DSD Stream File (DSF)     @tab   @tab X
+@item DSD Stream File (DSF)     @tab X @tab X
 @item DV video                  @tab X @tab X
 @item DXA                       @tab   @tab X
     @tab This format is used in the non-Windows version of the Feeble Files
@@ -738,6 +756,7 @@ library:
 @item raw DFPWM                 @tab X @tab X
 @item raw Dirac                 @tab X @tab X
 @item raw DNxHD                 @tab X @tab X
+@item raw DRA (Dynamic Resolution Adaptation) @tab @tab X
 @item raw DTS                   @tab X @tab X
 @item raw DTS-HD                @tab   @tab X
 @item raw E-AC-3                @tab X @tab X
@@ -1403,6 +1422,9 @@ following image formats are supported:
     @tab Codec used in Delphine Software International games.
 @item DFPWM                  @tab  X  @tab  X
 @item Digital Speech Standard - Standard Play mode (DSS SP) @tab     @tab  X
+    @tab Olympus, Philips and Grundig SP and variable rate SP. Decodes at 12000 Hz.
+@item Digital Speech Standard Pro (DS2) @tab     @tab  X
+    @tab QP and QP7 (16000 Hz) modes.
 @item Discworld II BMV Audio @tab     @tab  X
 @item COOK                   @tab     @tab  X
     @tab All versions except 5.1 are supported.
@@ -1427,8 +1449,8 @@ following image formats are supported:
 @item DPCM Xilam DERF        @tab     @tab  X
 @item DSD (Direct Stream Digital), least significant bit first  @tab  @tab  X
 @item DSD (Direct Stream Digital), most significant bit first   @tab  X  @tab  X
-@item DSD (Direct Stream Digital), least significant bit first, planar  @tab  @tab  X
-@item DSD (Direct Stream Digital), most significant bit first, planar   @tab  @tab  X
+@item DSD (Direct Stream Digital), least significant bit first, planar  @tab  X  @tab  X
+@item DSD (Direct Stream Digital), most significant bit first, planar   @tab  X  @tab  X
 @item DSP Group TrueSpeech   @tab     @tab  X
 @item DST (Direct Stream Transfer) @tab  @tab  X
 @item DV audio               @tab     @tab  X

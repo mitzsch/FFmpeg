@@ -21,13 +21,27 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
+#include "config_components.h"
+#include "amr.h"
 #include "avformat.h"
+#include "avio_internal.h"
+#include "avlanguage.h"
 #include "demux.h"
 #include "internal.h"
 #include "isom.h"
+#include "libavcodec/ac3_parser_internal.h"
+#include "libavcodec/dca.h"
+#include "libavcodec/flac.h"
+#include "libavcodec/g723_1.h"
 #include "libavcodec/mpeg4audio.h"
 #include "libavcodec/mpegaudiodata.h"
+#include "libavcodec/opus/parse.h"
+#include "libavcodec/vorbis_parser.h"
+#include "libavcodec/xiph.h"
 #include "libavutil/channel_layout.h"
+#include "libavutil/intreadwrite.h"
+#include "libavutil/mathematics.h"
+#include "libavutil/mem.h"
 
 /* http://www.mp4ra.org */
 /* ordered by muxing preference */
@@ -49,7 +63,7 @@ const AVCodecTag ff_mp4_obj_type[] = {
     { AV_CODEC_ID_AAC         , 0x67 }, /* MPEG-2 AAC Low */
     { AV_CODEC_ID_AAC         , 0x68 }, /* MPEG-2 AAC SSR */
     { AV_CODEC_ID_MP3         , 0x69 }, /* 13818-3 */
-    { AV_CODEC_ID_MP2         , 0x69 }, /* 11172-3 */
+    { AV_CODEC_ID_MP2         , 0x69 }, /* 13818-3 */
     { AV_CODEC_ID_MPEG1VIDEO  , 0x6A }, /* 11172-2 */
     { AV_CODEC_ID_MP3         , 0x6B }, /* 11172-3 */
     { AV_CODEC_ID_MJPEG       , 0x6C }, /* 10918-1 */
@@ -87,17 +101,17 @@ const AVCodecTag ff_codec_movdata_tags[] = {
     { AV_CODEC_ID_NONE, 0 },
 };
 
-/* map numeric codes from mdhd atom to ISO 639 */
-/* cf. QTFileFormat.pdf p253, qtff.pdf p205 */
-/* http://developer.apple.com/documentation/mac/Text/Text-368.html */
-/* deprecated by putting the code as 3*5 bits ASCII */
+/*
+ * Macintosh language codes mapped to ISO 639-2/B. See the QuickTime table:
+ * https://developer.apple.com/documentation/quicktime-file-format/language_code_values
+ */
 static const char mov_mdhd_language_map[][4] = {
     "eng",    /*   0 English */
-    "fra",    /*   1 French */
+    "fre",    /*   1 French */
     "ger",    /*   2 German */
     "ita",    /*   3 Italian */
     "dut",    /*   4 Dutch */
-    "sve",    /*   5 Swedish */
+    "swe",    /*   5 Swedish */
     "spa",    /*   6 Spanish */
     "dan",    /*   7 Danish */
     "por",    /*   8 Portuguese */
@@ -110,7 +124,7 @@ static const char mov_mdhd_language_map[][4] = {
     "ice",    /*  15 Icelandic */
     "mlt",    /*  16 Maltese */
     "tur",    /*  17 Turkish */
-    "hr ",    /*  18 Croatian */
+    "hrv",    /*  18 Croatian */
     "chi",    /*  19 Traditional Chinese */
     "urd",    /*  20 Urdu */
     "hin",    /*  21 Hindi */
@@ -122,19 +136,19 @@ static const char mov_mdhd_language_map[][4] = {
     "est",    /*  27 Estonian */
     "lav",    /*  28 Latvian */
     "smi",    /*  29 Sami */
-    "fo ",    /*  30 Faroese */
+    "fao",    /*  30 Faroese */
     "per",    /*  31 Farsi */
     "rus",    /*  32 Russian */
     "chi",    /*  33 Simplified Chinese */
-       "",    /*  34 Flemish */
-    "iri",    /*  35 Irish */
+    "dut",    /*  34 Flemish */
+    "gle",    /*  35 Irish */
     "alb",    /*  36 Albanian */
-    "ron",    /*  37 Romanian */
-    "ces",    /*  38 Czech */
-    "slk",    /*  39 Slovak */
+    "rum",    /*  37 Romanian */
+    "cze",    /*  38 Czech */
+    "slo",    /*  39 Slovak */
     "slv",    /*  40 Slovenian */
     "yid",    /*  41 Yiddish */
-    "sr ",    /*  42 Serbian */
+    "srp",    /*  42 Serbian */
     "mac",    /*  43 Macedonian */
     "bul",    /*  44 Bulgarian */
     "ukr",    /*  45 Ukrainian */
@@ -145,12 +159,12 @@ static const char mov_mdhd_language_map[][4] = {
     "aze",    /*  50 AzerbaijanAr */
     "arm",    /*  51 Armenian */
     "geo",    /*  52 Georgian */
-    "mol",    /*  53 Moldavian */
+    "rum",    /*  53 Moldavian */
     "kir",    /*  54 Kirghiz */
     "tgk",    /*  55 Tajiki */
     "tuk",    /*  56 Turkmen */
     "mon",    /*  57 Mongolian */
-       "",    /*  58 MongolianCyr */
+    "mon",    /*  58 MongolianCyr */
     "pus",    /*  59 Pashto */
     "kur",    /*  60 Kurdish */
     "kas",    /*  61 Kashmiri */
@@ -162,7 +176,7 @@ static const char mov_mdhd_language_map[][4] = {
     "ben",    /*  67 Bengali */
     "asm",    /*  68 Assamese */
     "guj",    /*  69 Gujarati */
-    "pa ",    /*  70 Punjabi */
+    "pan",    /*  70 Punjabi */
     "ori",    /*  71 Oriya */
     "mal",    /*  72 Malayalam */
     "kan",    /*  73 Kannada */
@@ -178,8 +192,8 @@ static const char mov_mdhd_language_map[][4] = {
     "may",    /*  83 MalayRoman */
     "may",    /*  84 MalayArabic */
     "amh",    /*  85 Amharic */
-    "tir",    /*  86 Galla */
-    "orm",    /*  87 Oromo */
+    "tir",    /*  86 Tigrinya */
+    "orm",    /*  87 Galla (Oromo) */
     "som",    /*  88 Somali */
     "swa",    /*  89 Swahili */
     "kin",    /*  90 Kinyarwanda */
@@ -231,33 +245,46 @@ static const char mov_mdhd_language_map[][4] = {
     "uig",    /* 136 Uighur */
     "dzo",    /* 137 Dzongkha */
     "jav",    /* 138 JavaneseRom */
+    /* 139-151 come from Apple's Script Manager constants in Script.h. */
+    "sun",    /* 139 SundaneseRom */
+    "glg",    /* 140 Galician */
+    "afr",    /* 141 Afrikaans */
+    "bre",    /* 142 Breton */
+    "iku",    /* 143 Inuktitut */
+    "gla",    /* 144 ScottishGaelic */
+    "glv",    /* 145 ManxGaelic */
+    "gle",    /* 146 IrishGaelicScript */
+    "ton",    /* 147 Tongan */
+    "grc",    /* 148 GreekAncient */
+    "kal",    /* 149 Greenlandic */
+    "aze",    /* 150 AzerbaijanRoman */
+    "nno",    /* 151 Nynorsk */
 };
 
-int ff_mov_iso639_to_lang(const char lang[4], int mp4)
+int ff_mov_pack_lang(const char lang[4])
 {
-    int i, code = 0;
+    const char *term;
+    size_t len = strspn(lang, "abcdefghijklmnopqrstuvwxyz");
 
-    /* old way, only for QT? */
-    for (i = 0; lang[0] && !mp4 && i < FF_ARRAY_ELEMS(mov_mdhd_language_map); i++) {
-        if (!strcmp(lang, mov_mdhd_language_map[i]))
-            return i;
-    }
-    /* XXX:can we do that in mov too? */
-    if (!mp4)
+    if ((len != 2 && len != 3) || lang[len])
         return -1;
-    /* handle undefined as such */
-    if (lang[0] == '\0')
-        lang = "und";
-    /* 5 bits ASCII */
-    for (i = 0; i < 3; i++) {
-        uint8_t c = lang[i];
-        c -= 0x60;
-        if (c > 0x1f)
-            return -1;
-        code <<= 5;
-        code |= c;
-    }
-    return code;
+    /* Normalize two-letter and bibliographic codes to terminology codes. */
+    if ((term = ff_convert_lang_to(lang, AV_LANG_ISO639_2_TERM)))
+        lang = term;
+    /* Normalize retired ISO 639-2 codes from existing metadata. */
+    else if (!strcmp(lang, "jaw"))
+        lang = "jav";
+    else if (!strcmp(lang, "scc"))
+        lang = "srp";
+    else if (!strcmp(lang, "scr"))
+        lang = "hrv";
+    else if (!strcmp(lang, "mol"))
+        lang = "ron";
+    /* assigned (cnr, zgh) or local use (qaa-qtz) codes, unknown to avlanguage.c */
+    else if (len != 3 || (strcmp(lang, "cnr") && strcmp(lang, "zgh") &&
+                         (strcmp(lang, "qaa") < 0 || strcmp(lang, "qtz") > 0)))
+        return -1;
+    return (lang[0] - 0x60) << 10 | (lang[1] - 0x60) << 5 | (lang[2] - 0x60);
 }
 
 int ff_mov_lang_to_iso639(unsigned code, char to[4])
@@ -267,10 +294,15 @@ int ff_mov_lang_to_iso639(unsigned code, char to[4])
     /* is it the mangled iso code? */
     /* see http://www.geocities.com/xhelmboyx/quicktime/formats/mp4-layout.txt */
     if (code >= 0x400 && code != 0x7fff) {
+        const char *bibl;
+
         for (i = 2; i >= 0; i--) {
             to[i] = 0x60 + (code & 0x1f);
             code >>= 5;
         }
+        bibl = ff_convert_lang_to(to, AV_LANG_ISO639_2_BIBL);
+        if (bibl)
+            memcpy(to, bibl, 4);
         return 1;
     }
     /* old fashion apple lang code */
@@ -322,9 +354,9 @@ void ff_mp4_parse_es_descr(AVIOContext *pb, int *es_id)
 
 static const AVCodecTag mp4_audio_types[] = {
     { AV_CODEC_ID_MP3ON4, AOT_PS   }, /* old mp3on4 draft */
-    { AV_CODEC_ID_MP3ON4, AOT_L1   }, /* layer 1 */
-    { AV_CODEC_ID_MP3ON4, AOT_L2   }, /* layer 2 */
-    { AV_CODEC_ID_MP3ON4, AOT_L3   }, /* layer 3 */
+    { AV_CODEC_ID_MP1,    AOT_L1   }, /* layer 1, one frame per AU */
+    { AV_CODEC_ID_MP2,    AOT_L2   }, /* layer 2, one frame per AU */
+    { AV_CODEC_ID_MP3ON4, AOT_L3   }, /* layer 3, mp3_channel_elements */
     { AV_CODEC_ID_MP4ALS, AOT_ALS  }, /* MPEG-4 ALS */
     { AV_CODEC_ID_NONE,   AOT_NULL },
 };
@@ -362,7 +394,11 @@ int ff_mp4_read_dec_config_descr(void *logctx, AVStream *st, AVIOContext *pb)
                                                 st->codecpar->extradata_size, 1, logctx);
             if (ret < 0)
                 return ret;
-            if (cfg.channels != st->codecpar->ch_layout.nb_channels) {
+            if (cfg.ps == 1)
+                cfg.channels = 2;
+            /* For an unresolved PCE, retain a layout but not a bare count. */
+            if ((cfg.channels > 0 || st->codecpar->ch_layout.order == AV_CHANNEL_ORDER_UNSPEC) &&
+                cfg.channels != st->codecpar->ch_layout.nb_channels) {
                 av_channel_layout_uninit(&st->codecpar->ch_layout);
                 st->codecpar->ch_layout.order = AV_CHANNEL_ORDER_UNSPEC;
                 st->codecpar->ch_layout.nb_channels = cfg.channels;
@@ -373,6 +409,9 @@ int ff_mp4_read_dec_config_descr(void *logctx, AVStream *st, AVIOContext *pb)
                 st->codecpar->sample_rate = cfg.ext_sample_rate;
             else
                 st->codecpar->sample_rate = cfg.sample_rate;
+            if (!(st->codecpar->codec_id = ff_codec_get_id(mp4_audio_types,
+                                                        cfg.object_type)))
+                st->codecpar->codec_id = AV_CODEC_ID_AAC;
             switch (cfg.object_type) {
             case AOT_AAC_MAIN:
             case AOT_AAC_LC:
@@ -382,7 +421,15 @@ int ff_mp4_read_dec_config_descr(void *logctx, AVStream *st, AVIOContext *pb)
             case AOT_ER_AAC_LD:
             case AOT_ER_AAC_ELD:
             case AOT_USAC:
-                st->codecpar->frame_size = cfg.frame_length;
+                st->codecpar->frame_size = ff_mpeg4audio_frame_length(&cfg);
+                break;
+            case AOT_L1:
+            case AOT_L2:
+                /* Access units are plain frames, the AudioSpecificConfig
+                 * is not their extradata. */
+                st->codecpar->frame_size = av_get_audio_frame_duration2(st->codecpar, 0);
+                av_freep(&st->codecpar->extradata);
+                st->codecpar->extradata_size = 0;
                 break;
             }
             av_log(logctx, AV_LOG_TRACE, "mp4a config channels %d obj %d ext obj %d "
@@ -390,12 +437,101 @@ int ff_mp4_read_dec_config_descr(void *logctx, AVStream *st, AVIOContext *pb)
                     cfg.object_type, cfg.ext_object_type,
                     cfg.sample_rate, cfg.ext_sample_rate,
                     cfg.frame_length);
-            if (!(st->codecpar->codec_id = ff_codec_get_id(mp4_audio_types,
-                                                        cfg.object_type)))
-                st->codecpar->codec_id = AV_CODEC_ID_AAC;
         }
     }
     return 0;
+}
+
+int ff_amr_write_config_atom(AVIOContext *pb,
+                             enum AVCodecID codec_id,
+                             int quicktime)
+{
+    avio_wb32(pb, FF_AMR_CONFIG_ATOM_SIZE);
+    /* Apple's layout uses samr for either codec. */
+    avio_write(pb, quicktime ? "samr" : "damr", 4);
+    avio_write(pb, "FFMP", 4);
+    avio_w8(pb, 0); /* decoder version */
+    /* All modes and comfort noise frames, per 3GPP TS 26.244, 6.7. */
+    avio_wb16(pb, codec_id == AV_CODEC_ID_AMR_WB ? 0x83FF : 0x81FF);
+    avio_w8(pb, 0); /* mode change period (no restriction) */
+    avio_w8(pb, 1); /* frames per sample */
+    return FF_AMR_CONFIG_ATOM_SIZE;
+}
+
+int ff_amr_check_frame_block(enum AVCodecID codec_id,
+                             const uint8_t *buf, int size,
+                             int channels)
+{
+    if (channels < 1)
+        return AVERROR_INVALIDDATA;
+
+    for (int ch = 0; ch < channels; ch++) {
+        int frame;
+
+        if (size <= 0)
+            return AVERROR_INVALIDDATA;
+        frame = ff_amr_frame_size(codec_id, *buf >> 3);
+        if (!frame)
+            return AVERROR_INVALIDDATA;
+        if (frame > size)
+            return codec_id == AV_CODEC_ID_AMR_NB && ch == channels - 1
+                   ? 0 : AVERROR_INVALIDDATA;
+        buf += frame;
+        size -= frame;
+    }
+    return size ? AVERROR_PATCHWELCOME : 0;
+}
+
+static int is_flac_streaminfo(const uint8_t *header)
+{
+    int type, size;
+
+    flac_parse_block_header(header, NULL, &type, &size);
+    return type == FLAC_METADATA_TYPE_STREAMINFO && size == FLAC_STREAMINFO_SIZE;
+}
+
+const uint8_t *ff_isom_flac_streaminfo(const uint8_t *data, int64_t size)
+{
+    if (!data || size < FLAC_STREAMINFO_SIZE)
+        return NULL;
+    if (memcmp(data, "fLaC", 4))
+        return size == FLAC_STREAMINFO_SIZE ? data : NULL;
+    if (size < 8 + FLAC_STREAMINFO_SIZE || !is_flac_streaminfo(data + 4))
+        return NULL;
+    return data + 8;
+}
+
+int ff_isom_read_dfla(void *logctx, AVCodecParameters *par, AVIOContext *pb, int64_t size)
+{
+    uint8_t header[8];
+    int ret;
+
+    if (size < 8 + FLAC_STREAMINFO_SIZE)
+        return AVERROR_INVALIDDATA;
+    if ((ret = ffio_read_size(pb, header, sizeof(header))) < 0)
+        return ret;
+    if (header[0] || !is_flac_streaminfo(header + 4)) {
+        av_log(logctx, AV_LOG_ERROR, "Invalid FLAC configuration box\n");
+        return AVERROR_INVALIDDATA;
+    }
+    if ((ret = ff_get_extradata(logctx, par, pb, FLAC_STREAMINFO_SIZE)) < 0)
+        return ret;
+    if (!(header[4] & 0x80))
+        av_log(logctx, AV_LOG_WARNING, "non-STREAMINFO FLACMetadataBlock(s) ignored\n");
+    return 0;
+}
+
+int ff_isom_write_dfla(AVIOContext *pb, const uint8_t *streaminfo)
+{
+    const int size = FLAC_STREAMINFO_SIZE;
+
+    avio_wb32(pb, 16 + size);
+    avio_wl32(pb, MKTAG('d', 'f', 'L', 'a'));
+    avio_wb32(pb, 0); /* version and flags */
+    avio_w8(pb, 0x80 | FLAC_METADATA_TYPE_STREAMINFO); /* last metadata block */
+    avio_wb24(pb, size);
+    avio_write(pb, streaminfo, size);
+    return 16 + size;
 }
 
 typedef struct MovChannelLayout {
@@ -417,7 +553,7 @@ static const MovChannelLayout mov_channel_layout[] = {
     { AV_CH_LAYOUT_5POINT0,                      (117<<16) | 5}, // kCAFChannelLayoutTag_MPEG_5_0_A
     { AV_CH_LAYOUT_5POINT1_BACK,                 (121<<16) | 6}, // kCAFChannelLayoutTag_MPEG_5_1_A
     { AV_CH_LAYOUT_5POINT1,                      (121<<16) | 6}, // kCAFChannelLayoutTag_MPEG_5_1_A
-    { AV_CH_LAYOUT_7POINT1,                      (128<<16) | 8}, // kCAFChannelLayoutTag_MPEG_7_1_C
+    { AV_CH_LAYOUT_7POINT1,                      (189<<16) | 8}, // kCAFChannelLayoutTag_WAVE_7_1
     { AV_CH_LAYOUT_7POINT1_WIDE,                 (126<<16) | 8}, // kCAFChannelLayoutTag_MPEG_7_1_A
     { AV_CH_LAYOUT_5POINT1_BACK|AV_CH_LAYOUT_STEREO_DOWNMIX, (130<<16) | 8}, // kCAFChannelLayoutTag_SMPTE_DTV
     { AV_CH_LAYOUT_2POINT1,                      (133<<16) | 3}, // kCAFChannelLayoutTag_DVD_4
@@ -468,3 +604,174 @@ const struct MP4TrackKindMapping ff_mov_track_kind_table[] = {
     { "urn:mpeg:dash:role:2011", dash_role_map },
     { 0, NULL }
 };
+
+#if CONFIG_MOV_DEMUXER || CONFIG_MOV_MUXER
+/* An audio sample entry may have only 16 bits for the sample rate.
+ * Prefer the full rate in its codec configuration when available. */
+int ff_mov_audio_sample_rate(const AVCodecParameters *par)
+{
+    const uint8_t *data = par->extradata;
+    int size = par->extradata_size;
+    unsigned rate = 0;
+
+    switch (par->codec_id) {
+    case AV_CODEC_ID_ALAC:
+        if (size >= 36)
+            rate = AV_RB32(data + 32);
+        break;
+    case AV_CODEC_ID_FLAC:
+        if (size == FLAC_STREAMINFO_SIZE)
+            rate = AV_RB24(data + 10) >> 4;
+        break;
+    case AV_CODEC_ID_VORBIS: {
+        const uint8_t *headers[3];
+        int sizes[3];
+
+        if (avpriv_split_xiph_headers(data, size, 30, headers, sizes) >= 0 &&
+            sizes[0] >= 30 && !memcmp(headers[0], "\x01vorbis", 7))
+            rate = AV_RL32(headers[0] + 12);
+        break;
+    }
+    }
+    return rate && rate <= INT_MAX ? rate : par->sample_rate;
+}
+
+/**
+ * @return the decoded length of a DTS packet from its core frame header, or
+ *         0 without one
+ */
+static int dts_packet_samples(int rate, const AVPacket *pkt)
+{
+    uint8_t hdr[DCA_CORE_FRAME_HEADER_SIZE + AV_INPUT_BUFFER_PADDING_SIZE] = { 0 };
+    DCACoreFrameHeader h;
+    int ret;
+
+    if (pkt->size < DCA_CORE_FRAME_HEADER_SIZE)
+        return 0;
+    ret = avpriv_dca_convert_bitstream(pkt->data, DCA_CORE_FRAME_HEADER_SIZE,
+                                       hdr, DCA_CORE_FRAME_HEADER_SIZE);
+    if (ret < 0 || avpriv_dca_parse_core_frame_header(&h, hdr, ret) < 0)
+        return 0;
+    // The decoder can output an extension such as X96 at another rate than
+    // the core's. A core at the stream rate is assumed to decode at it.
+    if (ff_dca_sample_rates[h.sr_code] != rate)
+        return 0;
+    return h.npcmblocks * DCA_PCMBLOCK_SAMPLES;
+}
+#endif
+
+static int flac_frame_samples(const uint8_t *buf, int size)
+{
+    int code, pos = 5;
+
+    if (size < 7)
+        return 0;
+    code = buf[2] >> 4;
+    if (code == 6 || code == 7) {
+        /* The block size follows the coded number. */
+        for (int i = 0x40; buf[4] & 0x80 && buf[4] & i; i >>= 1)
+            pos++;
+        if (pos + 2 > size)
+            return 0;
+        return (code == 6 ? buf[pos] : AV_RB16(buf + pos)) + 1;
+    }
+    if (code >= 8)
+        return 256 << (code - 8);
+    return code >= 2 ? 576 << (code - 2) : code ? 192 : 0;
+}
+
+static int64_t alac_frame_samples(const uint8_t *buf, int size,
+                                  const uint8_t *cookie, int cookie_size)
+{
+    uint32_t max;
+
+    if (size < 7 || cookie_size < 16)
+        return 0;
+    // The decoder rejects a frame longer than the default.
+    max = AV_RB32(cookie + 12);
+    // The element header can hold the length of a shorter frame.
+    return buf[2] & 0x10 ? FFMIN(AV_RB32(buf + 3) >> 1 | (buf[2] & 1U) << 31, max) : max;
+}
+
+static int64_t mov_codec_packet_samples(const AVCodecParameters *par, const AVPacket *pkt,
+                                        AVVorbisParseContext **vorbis)
+{
+    switch (par->codec_id) {
+#if CONFIG_MOV_DEMUXER || CONFIG_MOV_MUXER
+    case AV_CODEC_ID_G723_1: {
+        int64_t channels = FFMAX(1, par->ch_layout.nb_channels);
+        int64_t samples = 0;
+
+        /* Speech, comfort noise and untransmitted frames differ in size. */
+        for (int pos = 0; pos < pkt->size; ) {
+            int64_t bytes = channels * frame_size[pkt->data[pos] & 3];
+            if (bytes > pkt->size - pos)
+                return 0;
+            pos += bytes;
+            samples += FRAME_LEN;
+        }
+        return samples;
+    }
+#endif
+#if CONFIG_MOV_DEMUXER || CONFIG_MOV_MUXER || CONFIG_CAF_DEMUXER
+    case AV_CODEC_ID_OPUS: {
+        int samples = ff_opus_packet_samples(pkt->data, pkt->size);
+        return samples > 0 ? av_rescale(samples, par->sample_rate, OPUS_TIMESTAMP_RATE) : 0;
+    }
+#endif
+    case AV_CODEC_ID_FLAC:
+        return flac_frame_samples(pkt->data, pkt->size);
+    case AV_CODEC_ID_ALAC:
+        return alac_frame_samples(pkt->data, pkt->size, par->extradata, par->extradata_size);
+#if CONFIG_MOV_DEMUXER || CONFIG_MOV_MUXER
+    case AV_CODEC_ID_DTS:
+        /* The frame size from ddts takes precedence over the core. */
+        return par->frame_size > 0 ? par->frame_size : dts_packet_samples(par->sample_rate, pkt);
+    case AV_CODEC_ID_VORBIS: {
+        int samples, flags = 0;
+
+        if (!vorbis || !*vorbis)
+            return 0;
+        samples = av_vorbis_parse_frame_flags(*vorbis, pkt->data, pkt->size, &flags);
+        /* In-band headers can replace the sample description's setup. */
+        if (flags & (VORBIS_FLAG_HEADER | VORBIS_FLAG_SETUP))
+            av_vorbis_parse_free(vorbis);
+        return samples;
+    }
+#endif
+    default:
+        return 0;
+    }
+}
+
+int ff_mov_packet_samples(AVCodecParameters *par, const AVPacket *pkt,
+                          AVVorbisParseContext **vorbis)
+{
+    const uint8_t *info;
+    int duration;
+
+    if (pkt) {
+        int64_t samples = mov_codec_packet_samples(par, pkt, vorbis);
+        if (samples > 0)
+            return samples <= INT_MAX ? samples : 0;
+    } else if (par->codec_id == AV_CODEC_ID_EAC3) {
+        /* MOV assembles six audio blocks per packet. */
+        return AC3_FRAME_SIZE;
+    } else if (par->codec_id == AV_CODEC_ID_ALAC && par->extradata_size >= 16) {
+        uint32_t samples = AV_RB32(par->extradata + 12);
+        return samples <= INT_MAX ? samples : 0;
+    } else if (par->codec_id == AV_CODEC_ID_FLAC &&
+               (info = ff_isom_flac_streaminfo(par->extradata, par->extradata_size))) {
+        /* The block size is fixed when the minimum equals the maximum. */
+        return AV_RB16(info) == AV_RB16(info + 2) ? AV_RB16(info) : 0;
+    }
+
+    /* A bitrate estimate is not a coded sample count for trimming. */
+    if (par->codec_id == AV_CODEC_ID_WMAV1 || par->codec_id == AV_CODEC_ID_WMAV2)
+        return FFMAX(par->frame_size, 0);
+
+    duration = av_get_audio_frame_duration2(par, pkt ? pkt->size : par->block_align);
+    if (!pkt && !duration && par->frame_size > 0)
+        return par->frame_size;
+    return duration;
+}

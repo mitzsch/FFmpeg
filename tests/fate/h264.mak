@@ -197,6 +197,7 @@ FATE_H264  := $(FATE_H264:%=fate-h264-conformance-%)                    \
               fate-h264-data-partitioning-ab                            \
               fate-h264-data-partitioning-cip                           \
               fate-h264-data-partitioning-cip-strict                    \
+              fate-h264-frame-num-gap-wrap                              \
               fate-h264-intra-refresh-recovery                          \
               fate-h264-lossless                                        \
               fate-h264-3386                                            \
@@ -206,6 +207,10 @@ FATE_H264  := $(FATE_H264:%=fate-h264-conformance-%)                    \
 
 FATE_H264-$(call FRAMECRC, H264, H264, H264_PARSER SCALE_FILTER) += $(FATE_H264_REINIT_TESTS:%=fate-h264-reinit-%)
 FATE_H264-$(call FRAMECRC, H264, H264, H264_PARSER) += $(FATE_H264)
+FATE_H264-$(call FRAMECRC, H264, H264, H264_PARSER NOISE_BSF ERROR_RESILIENCE) += \
+    fate-h264-slice-error-recovery-cabac \
+    fate-h264-slice-error-recovery-cavlc
+FATE_H264-$(call FRAMECRC, H264, H264, H264_PARSER CONCAT_PROTOCOL SUBFILE_PROTOCOL) += fate-h264-cavlc-chunks-overread
 FATE_H264-$(call FRAMEMD5, H264, H264, H264_PARSER) += fate-h264-extreme-plane-pred \
                                                   fate-h264-sps-reorder-transition
 FATE_H264-$(call FRAMEMD5, MOV,  H264) += fate-h264-crop-to-container
@@ -262,7 +267,9 @@ FATE_H264_FFPROBE-$(call PARSERDEMDEC, H264, H264, H264) += fate-h264-skip-pred 
 
 FATE_SAMPLES_AVCONV += $(FATE_H264-yes)
 FATE_SAMPLES_FFPROBE += $(FATE_H264_FFPROBE-yes)
-fate-h264: $(FATE_H264-yes) $(FATE_H264_FFPROBE-yes)
+FATE_H264_GENERATED-$(call ALLYES, FFPROBE H264_DEMUXER H264_PARSER H264_DECODER FILE_PROTOCOL) += fate-h264-field-order-poc
+FATE_FFPROBE += $(FATE_H264_GENERATED-yes)
+fate-h264: $(FATE_H264-yes) $(FATE_H264_FFPROBE-yes) $(FATE_H264_GENERATED-yes)
 
 fate-h264-conformance-aud_mw_e:                   CMD = framecrc -i $(TARGET_SAMPLES)/h264-conformance/AUD_MW_E.264
 
@@ -493,8 +500,15 @@ fate-h264-ref-pic-mod-overflow:                   CMD = framecrc -i $(TARGET_SAM
 fate-h264-twofields-packet:                       CMD = framecrc -i $(TARGET_SAMPLES)/h264/twofields_packet.mp4 -an -frames 30
 fate-h264-unescaped-extradata:                    CMD = framecrc -i $(TARGET_SAMPLES)/h264/unescaped_extradata.mp4 -an -frames 10
 fate-h264-3386:                                   CMD = framecrc -i $(TARGET_SAMPLES)/h264/bbc2.sample.h264
+fate-h264-frame-num-gap-wrap:                     CMD = framecrc -i $(TARGET_SAMPLES)/h264/frame_num_gap_wrap.h264
 fate-h264-missing-frame:                          CMD = framecrc -i $(TARGET_SAMPLES)/h264/nondeterministic_cut.h264
 fate-h264-timecode:                               CMD = framecrc -i $(TARGET_SAMPLES)/h264/crew_cif_timecode-2.h264
+fate-h264-slice-error-recovery-cabac:             CMD = threads=1 framecrc -bsf:v noise=amount=2800 -i $(TARGET_SAMPLES)/h264-conformance/CABACI3_Sony_B.jsv -frames:v 5
+fate-h264-slice-error-recovery-cavlc:             CMD = threads=1 framecrc -bsf:v noise=amount=1300 -i $(TARGET_SAMPLES)/h264-conformance/SVA_Base_B.264 -frames:v 5
+
+# Omit the last byte of the first picture, then resume at the second picture.
+fate-h264-cavlc-chunks-overread: INPUT = $(TARGET_SAMPLES)/h264-conformance/SVA_Base_B.264
+fate-h264-cavlc-chunks-overread: CMD = framecrc -ec 0 -flags2 +chunks -i "concat:subfile,,end,1951,,:$(INPUT)|subfile,,start,1952,,:$(INPUT)" -frames:v 2
 
 fate-h264-reinit-%:                               CMD = framecrc -i $(TARGET_SAMPLES)/h264/$(@:fate-h264-%=%).h264 -vf scale,format=yuv444p10le,scale=w=352:h=288
 
@@ -531,3 +545,17 @@ FATE_SAMPLES_DUMP_DATA += fate-h264-encparams
 fate-h264-twofields-packet-probe: CMD = run ffprobe$(PROGSSUF)$(EXESUF) -bitexact -v 0 -select_streams v \
                                           -show_entries stream=field_order,avg_frame_rate \
                                           $(TARGET_SAMPLES)/h264/twofields_packet.mp4
+
+# SPS, PPS, picture timing SEI (pic_struct 3) and a 16x32 MBAFF IDR
+# with delta_pic_order_cnt_bottom = -1. The parser must report BFF.
+tests/data/h264-pic-struct-mismatch.h264: TAG = GEN
+tests/data/h264-pic-struct-mismatch.h264: | tests/data
+	$(M){ printf '\000\000\000\001\147\144\000\025\254\331\133\140\042\000\000\003\000\002\000\000\003\000\144\076\050\123\054' && \
+	      printf '\000\000\000\001\150\373\243\313\042\300' && \
+	      printf '\000\000\000\001\006\001\001\062\200' && \
+	      printf '\000\000\000\001\145\210\202\013\002\277\366\366\163\174\012\153\155\260\365\037'; } > $@
+
+fate-h264-field-order-poc: tests/data/h264-pic-struct-mismatch.h264
+fate-h264-field-order-poc: CMD = run ffprobe$(PROGSSUF)$(EXESUF) -v error -bitexact \
+    -show_entries stream=field_order:frame=interlaced_frame,top_field_first -of compact \
+    $(TARGET_PATH)/tests/data/h264-pic-struct-mismatch.h264

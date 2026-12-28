@@ -59,6 +59,7 @@ typedef struct MOVIentry {
 #define MOV_SYNC_SAMPLE         0x0001
 #define MOV_PARTIAL_SYNC_SAMPLE 0x0002
 #define MOV_DISPOSABLE_SAMPLE   0x0004
+#define MOV_END_TRUN            0x0008
     uint32_t     flags;
     AVProducerReferenceTime prft;
 } MOVIentry;
@@ -78,6 +79,7 @@ typedef struct HintSampleQueue {
 } HintSampleQueue;
 
 typedef struct MOVFragmentInfo {
+    int64_t tfra_time;   ///< presentation time of the indexed sample
     int64_t offset;
     int64_t time;
     int64_t duration;
@@ -91,6 +93,11 @@ typedef struct MovTag {
     uint32_t   *id; ///< trackID of the referenced track
 } MovTag;
 
+typedef struct MOVFragmentBounds {
+    int64_t start;
+    int64_t end;
+} MOVFragmentBounds;
+
 typedef struct MOVTrack {
     int         mode;
     int         entry_version;
@@ -98,6 +105,7 @@ typedef struct MOVTrack {
     unsigned    timescale;
     uint64_t    time;
     int64_t     track_duration;
+    MOVFragmentBounds *fragment_bounds;
     int         last_sample_is_subtitle_end;
 
     /* multiple stsd */
@@ -105,8 +113,9 @@ typedef struct MOVTrack {
     int         last_stsd_index;
     uint8_t     **extradata;
     int         *extradata_size;
+    struct AVVorbisParseContext *vorbis_parse;
 
-    long        sample_count;
+    int64_t     sample_count;
     long        sample_size;
     long        chunkCount;
     int         has_keyframes;
@@ -135,12 +144,16 @@ typedef struct MOVTrack {
     int         nb_tref_tags;
     MovTag      *tref_tags;
     int64_t     start_dts;
+    int         start_dts_explicit; ///< initial origin was set by frag_discont
     int64_t     start_cts;
     int64_t     end_pts;
     int64_t     elst_end_pts;
     int         end_reliable;
+    int         end_trimmed; ///< trailing discard fixes the end independently of the next DTS
     int64_t     dts_shift;
     int64_t     start_delay; ///< presentation delay kept in the composition offsets
+    int         dts_shift_final; ///< dts_shift covers the leading pictures
+    int         has_editlist; ///< track carries an edit list in the moov
 
     int         hint_track;   ///< the track that hints this track, -1 if no hint track is set
     int         nb_src_track;
@@ -176,8 +189,6 @@ typedef struct MOVTrack {
         int     slices;
     } vc1_info;
 
-    void       *eac3_priv;
-
     MOVMuxCencContext cenc;
 
     uint32_t palette[AVPALETTE_COUNT];
@@ -201,6 +212,7 @@ typedef struct MOVTrack {
 typedef enum {
     MOV_ENC_NONE = 0,
     MOV_ENC_CENC_AES_CTR,
+    MOV_ENC_CENC_AES_CBC,
 } MOVEncryptionScheme;
 
 typedef enum {
@@ -230,14 +242,15 @@ typedef struct MOVMuxContext {
     int iods_audio_profile;
 
     int moov_written;
-    int64_t moov_end; ///< End of the initial moov atom.
+    int flush_error;
+    int64_t *moov_end; ///< Optional caller-owned offset of the end of the initial moov.
+    int64_t moov_file_offset; ///< File offset when staging a moov in a buffer.
     int fragments;
     int max_fragment_duration;
     int min_fragment_duration;
     int max_fragment_size;
     int ism_lookahead;
     AVIOContext *mdat_buf;
-    int first_trun;
 
     int video_track_timescale;
 
@@ -263,6 +276,8 @@ typedef struct MOVMuxContext {
     int encryption_key_len;
     uint8_t *encryption_kid;
     int encryption_kid_len;
+    uint8_t *encryption_iv;
+    int encryption_iv_len;
 
     int use_stream_ids_as_track_ids;
     int track_ids_ok;
@@ -306,8 +321,13 @@ typedef struct MOVMuxContext {
 
 int ff_mov_write_packet(AVFormatContext *s, AVPacket *pkt);
 
+/* The caller owns bounds and keeps it alive until the child is finalized. */
+void ff_mov_set_audio_fragment_bounds(AVFormatContext *s, int stream_index,
+                                       MOVFragmentBounds *bounds);
+
 int ff_mov_set_fragment_end_hint(AVFormatContext *s, int stream_index,
-                                 const AVPacket *pkt, AVRational src_time_base);
+                                 const AVPacket *pkt, AVRational src_time_base,
+                                 int64_t *cut_pts);
 
 int ff_mov_init_hinting(AVFormatContext *s, int index, int src_index);
 int ff_mov_add_hinted_packet(AVFormatContext *s, AVPacket *pkt,

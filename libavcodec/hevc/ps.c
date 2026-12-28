@@ -579,7 +579,7 @@ static int decode_vps_ext(GetBitContext *gb, AVCodecContext *avctx, HEVCVPS *vps
 
     if (get_bits1(gb)) { /* vps_nuh_layer_id_present_flag */
         int layer_id_in_nuh = get_bits(gb, 6);
-        if (layer_id_in_nuh >= FF_ARRAY_ELEMS(vps->layer_idx)) {
+        if (!layer_id_in_nuh || layer_id_in_nuh >= FF_ARRAY_ELEMS(vps->layer_idx)) {
             av_log(avctx, AV_LOG_ERROR, "Invalid layer_id_in_nuh[1]: %d\n",
                    layer_id_in_nuh);
             return AVERROR_INVALIDDATA;
@@ -2488,9 +2488,9 @@ int ff_hevc_compute_poc2(unsigned log2_max_poc_lsb, int pocTid0, int poc_lsb, in
     int poc_msb;
 
     if (poc_lsb < prev_poc_lsb && prev_poc_lsb - poc_lsb >= max_poc_lsb / 2)
-        poc_msb = prev_poc_msb + max_poc_lsb;
+        poc_msb = prev_poc_msb + (unsigned)max_poc_lsb;
     else if (poc_lsb > prev_poc_lsb && poc_lsb - prev_poc_lsb > max_poc_lsb / 2)
-        poc_msb = prev_poc_msb - max_poc_lsb;
+        poc_msb = prev_poc_msb - (unsigned)max_poc_lsb;
     else
         poc_msb = prev_poc_msb;
 

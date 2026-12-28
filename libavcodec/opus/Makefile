@@ -28,6 +28,10 @@ OBJS-$(CONFIG_OPUS_ENCODER) +=  \
     opus/rc.o                   \
     opus/tab.o                  \
 
+STLIBOBJS-$(CONFIG_CAF_DEMUXER)      += opus/frame_duration_tab.o
 STLIBOBJS-$(CONFIG_MATROSKA_DEMUXER) += opus/frame_duration_tab.o
 STLIBOBJS-$(CONFIG_MATROSKA_MUXER)   += opus/frame_duration_tab.o
+STLIBOBJS-$(CONFIG_MOV_DEMUXER)      += opus/frame_duration_tab.o
+STLIBOBJS-$(CONFIG_MOV_MUXER)        += opus/frame_duration_tab.o
+STLIBOBJS-$(CONFIG_OGG_MUXER)        += opus/frame_duration_tab.o
 STLIBOBJS-$(CONFIG_WEBM_MUXER)       += opus/frame_duration_tab.o

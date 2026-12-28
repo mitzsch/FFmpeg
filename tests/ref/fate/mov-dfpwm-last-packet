@@ -1,5 +1,5 @@
-71833d5f8eaa866d5bbb425edb7ad63d *tests/data/fate/mov-dfpwm-last-packet.mov
-656 tests/data/fate/mov-dfpwm-last-packet.mov
+50dde05e663ea5ceeac19bca14f583c7 *tests/data/fate/mov-dfpwm-last-packet.mov
+732 tests/data/fate/mov-dfpwm-last-packet.mov
 #tb 0: 1/48000
 #media_type 0: audio
 #codec_id 0: dfpwm
